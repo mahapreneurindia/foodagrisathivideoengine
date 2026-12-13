@@ -1,0 +1,287 @@
+name: Render Cinematic Video
+on:
+  repository_dispatch:
+    types: [generate_video]
+  workflow_dispatch:
+    inputs:
+      render_mode:
+        description: "Render mode (e.g. ugc_ad or default)"
+        required: false
+        type: string
+      job_id:
+        description: "Job ID"
+        required: false
+        type: string
+      payload_json:
+        description: "Optional JSON payload"
+        required: false
+        type: string
+      render_style:
+        description: 'Render style (hybrid, 2d_animation, 25d_cutaway, ugc_clone, gamma_deck, or broll)'
+        required: false
+        default: 'hybrid'
+        type: string
+      pacing_preset:
+        description: 'Pacing preset (standard or zack_explainer)'
+        required: false
+        default: 'standard'
+        type: string
+      stitch_mode:
+        description: 'Set to chapter_stitch to join ordered chapter video URLs'
+        required: false
+        default: ''
+        type: string
+      chapter_manifest_json:
+        description: 'JSON array of ordered chapter objects/URLs for stitching'
+        required: false
+        default: ''
+        type: string
+      theme:
+        description: 'Visual theme (auto, govt_scheme, agri_fresh, business_pro, breaking_news)'
+        required: false
+        default: 'auto'
+        type: string
+
+jobs:
+  build-and-upload:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: '**/requirements.txt'
+
+      - name: Install System Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends -o Acquire::Retries=3 fonts-lohit-deva fonts-dejavu-core fontconfig libraqm0 libharfbuzz0b
+          sudo apt-get install -y -qq --no-install-recommends fonts-noto-devanagari || true
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          fi
+          sudo fc-cache -f
+
+      - name: Install Python Requirements
+        run: pip install -r requirements.txt
+
+      - name: Cache Playwright Chromium
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('requirements.txt') }}
+
+      - name: Cache HuggingFace Whisper Models
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: ${{ runner.os }}-hf-whisper-small
+
+      - name: Install Playwright Chromium
+        run: |
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
+            python -m playwright install chromium
+          fi
+          sudo python -m playwright install-deps chromium || python -m playwright install-deps chromium
+
+      - name: Clone Cinematic Skill
+        run: git clone https://github.com/Moh4696/cinematic-skill.git /tmp/cinematic-skill
+
+      - name: Process Sarvam AI & Render Video
+        env:
+          PYTHONUNBUFFERED: "1"
+          SARVAM_API_KEY: ${{ secrets.SARVAM_API_KEY }}
+          COVERR_API_KEY: ${{ secrets.COVERR_API_KEY }}
+          UNSPLASH_ACCESS_KEY: ${{ secrets.UNSPLASH_ACCESS_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          HEYGEN_API_KEY: ${{ secrets.HEYGEN_API_KEY }}
+          FAL_API_KEY: ${{ secrets.FAL_API_KEY }}
+          GAMMA_API_KEY: ${{ secrets.GAMMA_API_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          JOB_ID: ${{ github.event.client_payload.job_id || inputs.job_id }}
+          INPUT_RENDER_MODE: ${{ inputs.render_mode }}
+          INPUT_PAYLOAD_JSON: ${{ inputs.payload_json }}
+          RENDER_STYLE: ${{ inputs.render_style || github.event.client_payload.render_style || 'hybrid' }}
+          VIDEO_THEME: ${{ inputs.theme || github.event.client_payload.theme || 'auto' }}
+          PACING_PRESET: ${{ inputs.pacing_preset || github.event.client_payload.pacing_preset || 'standard' }}
+          STITCH_MODE: ${{ inputs.stitch_mode || github.event.client_payload.stitch_mode || '' }}
+          CHAPTER_MANIFEST_JSON: ${{ inputs.chapter_manifest_json || '' }}
+        run: |
+          echo "Executing TTS and Skia rendering pipeline..."
+          mkdir -p /tmp/video-job
+
+          if [ -n "$GAMMA_API_KEY" ]; then
+            echo "::add-mask::$GAMMA_API_KEY"
+          fi
+
+          if [ -n "$INPUT_PAYLOAD_JSON" ]; then
+            printf '%s' "$INPUT_PAYLOAD_JSON" > /tmp/video-job/payload.json
+          else
+            cat << 'EOF' > /tmp/video-job/payload.json
+          ${{ toJSON(github.event.client_payload) }}
+          EOF
+          fi
+
+          PAYLOAD_GAMMA_KEY=$(python3 -c "import json; p=json.load(open('/tmp/video-job/payload.json')); d=p.get('client_payload', p); print(d.get('gamma_api_key') or '')")
+          if [ -n "$PAYLOAD_GAMMA_KEY" ]; then
+            echo "::add-mask::$PAYLOAD_GAMMA_KEY"
+          fi
+
+          RENDER_MODE=$(python3 -c "import json, os; p=json.load(open('/tmp/video-job/payload.json')); d=p.get('client_payload', p); print((os.environ.get('INPUT_RENDER_MODE') or d.get('render_mode') or '').strip())")
+          echo "Detected render_mode: $RENDER_MODE"
+
+          if [ "$RENDER_MODE" = "ugc_ad" ]; then
+            python3 -u ugc_engine/render_ugc.py --payload /tmp/video-job/payload.json --output /tmp/video-job/final.mp4 --manifest /tmp/video-job/ugc_manifest.json
+          elif [ "$RENDER_MODE" = "gamma_course" ] || [ "$RENDER_MODE" = "gamma_carousel" ]; then
+            python3 -u gamma_engine/render_gamma_course.py --payload /tmp/video-job/payload.json --output /tmp/video-job/final.mp4 --result-out /tmp/video-job/upload_result.json
+          else
+            python3 -u scripts/render.py --payload /tmp/video-job/payload.json --output /tmp/video-job/final.mp4 --render-style "$RENDER_STYLE" --theme "$VIDEO_THEME" --pacing-preset "$PACING_PRESET" --stitch-mode "$STITCH_MODE" --chapter-manifest-json "$CHAPTER_MANIFEST_JSON"
+          fi
+
+      - name: Upload to Supabase Storage
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          JOB_ID: ${{ github.event.client_payload.job_id || inputs.job_id }}
+          TENANT_ID: ${{ github.event.client_payload.tenant_id || github.event.client_payload.tenantId }}
+          RENDER_STYLE: ${{ inputs.render_style || github.event.client_payload.render_style || 'hybrid' }}
+        run: |
+          if [ -f /tmp/video-job/upload_result.json ]; then
+            echo "Artifacts already uploaded by engine; skipping duplicate upload."
+          elif [ -f /tmp/video-job/ugc_manifest.json ]; then
+            python3 -u scripts/upload_to_supabase.py /tmp/video-job/final.mp4 "$JOB_ID" --manifest /tmp/video-job/ugc_manifest.json --result-out /tmp/video-job/upload_result.json
+          else
+            python3 -u scripts/upload_to_supabase.py /tmp/video-job/final.mp4 "$JOB_ID" --result-out /tmp/video-job/upload_result.json
+          fi
+
+      - name: Upload SRT Caption Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: srt-captions
+          path: /tmp/video-job/*.srt
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Send Webhook to Next.js
+        if: always()
+        env:
+          NEXTJS_APP_URL: ${{ secrets.NEXTJS_APP_URL }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+          VIDEO_WEBHOOK_SECRET: ${{ secrets.VIDEO_WEBHOOK_SECRET }}
+          JOB_ID: ${{ github.event.client_payload.job_id || inputs.job_id }}
+          TENANT_ID: ${{ github.event.client_payload.tenant_id || github.event.client_payload.tenantId }}
+          SUPABASE_BASE_URL: ${{ secrets.SUPABASE_URL }}
+          JOB_STATUS: ${{ job.status }}
+          RENDER_STYLE: ${{ inputs.render_style || github.event.client_payload.render_style || 'hybrid' }}
+          VIDEO_THEME: ${{ inputs.theme || github.event.client_payload.theme || 'auto' }}
+          PACING_PRESET: ${{ inputs.pacing_preset || github.event.client_payload.pacing_preset || 'standard' }}
+          STITCH_MODE: ${{ inputs.stitch_mode || github.event.client_payload.stitch_mode || '' }}
+          CHAPTER_MANIFEST_JSON: ${{ inputs.chapter_manifest_json || '' }}
+        run: |
+          if [ "$JOB_STATUS" == "success" ]; then
+            export FINAL_STATUS="completed"
+          else
+            export FINAL_STATUS="failed"
+          fi
+
+          BASE_APP_URL="${NEXTJS_APP_URL:-https://mahapreneurindiasocialmanagement.vercel.app}"
+          WEBHOOK_URL="${BASE_APP_URL%/}/api/video/webhook"
+
+          WEBHOOK_BODY=$(python3 - << 'PYEOF'
+          import json, os
+
+          payload_path = "/tmp/video-job/payload.json"
+          raw_payload = json.load(open(payload_path)) if os.path.isfile(payload_path) else {}
+          pdata = raw_payload.get("client_payload", raw_payload) if isinstance(raw_payload, dict) else {}
+
+          job_id = os.environ.get("JOB_ID") or str(pdata.get("job_id") or pdata.get("jobId") or "")
+          tenant_id = os.environ.get("TENANT_ID") or str(pdata.get("tenant_id") or pdata.get("tenantId") or "")
+          base = os.environ.get("SUPABASE_BASE_URL", "").rstrip("/")
+          status = os.environ.get("FINAL_STATUS", "failed")
+
+          default_url = f"{base}/storage/v1/object/public/media/{job_id}/final.mp4" if (base and job_id) else ""
+          res_path = "/tmp/video-job/upload_result.json"
+          res = json.load(open(res_path)) if os.path.isfile(res_path) else {}
+          meta_path = "/tmp/video-job/render_meta.json"
+          meta = json.load(open(meta_path)) if os.path.isfile(meta_path) else {}
+          final_url = res.get("video_url") or default_url
+
+          resolved_style = str(
+              meta.get("render_style")
+              or pdata.get("render_style")
+              or pdata.get("renderStyle")
+              or os.environ.get("RENDER_STYLE")
+              or "hybrid"
+          ).strip().lower()
+          resolved_theme = str(
+              meta.get("theme")
+              or pdata.get("theme")
+              or os.environ.get("VIDEO_THEME")
+              or "auto"
+          ).strip().lower()
+          resolved_pacing = str(
+              meta.get("pacing_preset")
+              or pdata.get("pacing_preset")
+              or os.environ.get("PACING_PRESET")
+              or "standard"
+          ).strip().lower()
+
+          body = {
+              "jobId": job_id,
+              "tenantId": tenant_id,
+              "job_id": job_id,
+              "tenant_id": tenant_id,
+              "status": status,
+              "videoUrl": final_url,
+              "video_url": final_url,
+              "supabase_url": final_url,
+              "render_style": resolved_style,
+              "theme": resolved_theme,
+              "pacing_preset": resolved_pacing,
+          }
+          for k in ("study_pdf_url", "pptx_url", "carousel_urls", "gamma_id", "gamma_url", "gamma_credits_used", "variations", "thumbnail_url", "reel_cover_url", "stitched_video_url", "is_stitched_master", "chapter_count", "total_duration_sec", "stitched_cover_url", "clips", "mode"):
+              if k in res and res[k] is not None:
+                  body[k] = res[k]
+
+          srt_candidate = str(meta.get("srt_path") or (f"/tmp/video-job/{job_id}.srt" if job_id else "") or "/tmp/video-job/final.srt")
+          if srt_candidate and os.path.isfile(srt_candidate):
+              try:
+                  srt_txt = open(srt_candidate, "r", encoding="utf-8").read().strip()
+                  if srt_txt:
+                      body["srt_content"] = srt_txt
+              except Exception:
+                  pass
+
+          print(json.dumps(body))
+          PYEOF
+          )
+
+          SECRET=$(printf '%s' "${VIDEO_WEBHOOK_SECRET:-$WEBHOOK_SECRET}" | tr -d '\r\n' | xargs)
+          echo "Posting webhook to: $WEBHOOK_URL"
+          HTTP_CODE=$(curl -sS --max-time 30 --retry 2 --retry-delay 3 --retry-all-errors \
+            -o /tmp/video-job/webhook_response.txt -w "%{http_code}" \
+            -X POST "$WEBHOOK_URL" \
+            -H "Content-Type: application/json" \
+            -H "x-webhook-secret: $SECRET" \
+            -H "Authorization: Bearer $SECRET" \
+            -d "$WEBHOOK_BODY")
+
+          echo "Webhook HTTP status: $HTTP_CODE"
+          echo "Webhook response body:"
+          cat /tmp/video-job/webhook_response.txt || true
+          echo ""
+
+          if [ -z "$HTTP_CODE" ] || [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+            echo "ERROR: Webhook failed with HTTP status $HTTP_CODE"
+            exit 1
+          fi

@@ -1,0 +1,493 @@
+import asyncio
+import base64
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import requests
+
+
+SARVAM_TTS_URL = "https://api.sarvam.ai/text-to-speech"
+DEFAULT_SARVAM_SPEAKER = "kavya"
+DEFAULT_SARVAM_MODEL = "bulbul:v3"
+V4_SARVAM_MODEL = "bulbul:v4-flash"
+CLASSIC_V3_SPEAKERS = {"shubh", "priya", "kavya", "meera", "pavithra", "maitreyi", "arvind", "amol", "amartya", "diya", "neel", "misha", "vian", "arjun", "maya", "anushka", "abhilash", "manisha", "vidya", "arya", "karun", "hitesh"}
+DEFAULT_EDGE_VOICE = "mr-IN-AarohiNeural"
+MAX_SARVAM_CHUNK_CHARS = 400
+DEFAULT_SPEAKER_VOICES: dict[str, str] = {"host": "abhilash", "expert": "anushka"}
+
+
+def resolve_scene_speaker(
+    scene_speaker: str | None = None,
+    speaker_voices: dict | None = None,
+    fallback_speaker: str | None = None,
+) -> tuple[str, str]:
+    """Map scene speaker role ('host' | 'expert') or explicit name to (role, sarvam_speaker)."""
+    raw = str(scene_speaker or "").strip()
+    role_key = raw.lower()
+    voices = dict(DEFAULT_SPEAKER_VOICES)
+    if isinstance(speaker_voices, dict):
+        for k, v in speaker_voices.items():
+            if str(k).strip() and str(v or "").strip():
+                voices[str(k).strip().lower()] = str(v).strip()
+    if role_key in ("host", "expert"):
+        return role_key, voices.get(role_key, DEFAULT_SPEAKER_VOICES[role_key])
+    if raw:
+        return "", raw
+    return "host" if isinstance(speaker_voices, dict) and speaker_voices else "", (
+        fallback_speaker or os.environ.get("SARVAM_SPEAKER") or DEFAULT_SARVAM_SPEAKER
+    )
+
+_MARATHI_LATIN_MAP: dict[str, str] = {
+    "agro": "ॲग्रो",
+    "cmegp": "सीएमईजीपी",
+    "pmegp": "पीएमईजीपी",
+    "dpr": "डीपीआर",
+    "msme": "एमएसएमई",
+    "udyam": "उद्यम",
+    "pan": "पॅन",
+    "aadhaar": "आधार",
+    "aadhar": "आधार",
+    "online": "ऑनलाइन",
+    "portal": "पोर्टल",
+    "bank": "बँक",
+    "loan": "लोन",
+    "subsidy": "सबसिडी",
+    "mahapreneur": "महाप्रेन्युअर",
+    "nizerna": "निझर्ना",
+    "gst": "जीएसटी",
+    "kyc": "केवायसी",
+    "emi": "ईएमआय",
+    "roi": "आरओआय",
+}
+_MARATHI_LATIN_RE = re.compile(
+    r"\b(" + "|".join(re.escape(k) for k in _MARATHI_LATIN_MAP) + r")\b",
+    re.IGNORECASE,
+)
+
+_HINDI_ACRONYM_MAP: dict[str, str] = {
+    "cmegp": "सीएमईजीपी",
+    "pmegp": "पीएमईजीपी",
+    "dpr": "डीपीआर",
+    "gst": "जीएसटी",
+    "msme": "एमएसएमई",
+    "roi": "आरओआय",
+    "kyc": "केवायसी",
+    "emi": "ईएमआई",
+    "pan": "पैन",
+    "aadhaar": "आधार",
+    "aadhar": "आधार",
+    "udyam": "उद्यम",
+    "agro": "एग्रो",
+}
+_HINDI_ACRONYM_RE = re.compile(
+    r"\b(" + "|".join(re.escape(k) for k in _HINDI_ACRONYM_MAP) + r")\b",
+    re.IGNORECASE,
+)
+
+
+_PHONETIC_DICT_PATH = Path(__file__).resolve().parent.parent / "engine" / "phonetic_dict.json"
+_PHONETIC_DICT_CACHE: dict | None = None
+
+
+def _load_phonetic_dict() -> dict:
+    """Load and cache engine/phonetic_dict.json."""
+    global _PHONETIC_DICT_CACHE
+    if _PHONETIC_DICT_CACHE is None:
+        try:
+            _PHONETIC_DICT_CACHE = json.loads(_PHONETIC_DICT_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            _PHONETIC_DICT_CACHE = {}
+    return _PHONETIC_DICT_CACHE
+
+
+def transliterate_marathi_text(text: str) -> str:
+    """Transliterate common English/Latin brand and scheme words into Devanagari for Marathi."""
+    if not text:
+        return ""
+    return _MARATHI_LATIN_RE.sub(lambda m: _MARATHI_LATIN_MAP.get(m.group(1).lower(), m.group(0)), text)
+
+
+def _apply_word_map(text: str, mapping: dict[str, str]) -> str:
+    """Apply longest-first, word-boundary-safe replacements for ASCII and Unicode tokens."""
+    if not mapping:
+        return text
+    out = text
+    for src in sorted(mapping.keys(), key=len, reverse=True):
+        dst = str(mapping[src])
+        if not src:
+            continue
+        if re.fullmatch(r"[A-Za-z0-9_.-]+", src):
+            out = re.sub(rf"\b{re.escape(src)}\b", dst, out, flags=re.IGNORECASE)
+        else:
+            out = out.replace(src, dst)
+    return out
+
+
+def normalize_text_for_tts(
+    text: str,
+    language: str = "mr",
+    custom_overrides: dict[str, str] | None = None,
+) -> str:
+    """Normalize symbols, acronyms, and vocabulary via phonetic_dict.json + per-tenant overrides (TTS-only)."""
+    if not text:
+        return ""
+    lang = (language or "mr").split("-")[0].strip().lower()
+    pdict = _load_phonetic_dict()
+    lang_cfg = pdict.get(lang) if isinstance(pdict.get(lang), dict) else {}
+
+    out = text
+    # 1. Symbols & units (%, ₹, Rs., /)
+    if lang == "mr":
+        out = re.sub(r"\s*%", " टक्के", out)
+        out = re.sub(r"(?:₹|Rs\.?)\s*", "रुपये ", out, flags=re.IGNORECASE)
+        out = re.sub(r"(?<=[^\W\d_])\s*/\s*(?=[^\W\d_])", " किंवा ", out)
+    elif lang == "hi":
+        out = re.sub(r"\s*%", " प्रतिशत", out)
+        out = re.sub(r"(?:₹|Rs\.?)\s*", "रुपये ", out, flags=re.IGNORECASE)
+        out = re.sub(r"(?<=[^\W\d_])\s*/\s*(?=[^\W\d_])", " या ", out)
+    else:
+        out = re.sub(r"(?:₹|Rs\.?)\s*", "Rupees ", out, flags=re.IGNORECASE)
+
+    # 2. Per-tenant custom overrides take highest precedence over default dictionary
+    if isinstance(custom_overrides, dict) and custom_overrides:
+        out = _apply_word_map(out, custom_overrides)
+
+    # 3. Language dictionary acronyms & vocabulary fixes
+    acronyms = lang_cfg.get("acronyms") if isinstance(lang_cfg.get("acronyms"), dict) else {}
+    vocab = lang_cfg.get("vocab") if isinstance(lang_cfg.get("vocab"), dict) else {}
+    out = _apply_word_map(out, acronyms)
+    out = _apply_word_map(out, vocab)
+
+    return re.sub(r"\s+", " ", out).strip()
+
+
+def _split_tts_chunks(text: str, max_chars: int = MAX_SARVAM_CHUNK_CHARS) -> list[str]:
+    """Split text on sentence boundaries (।, ., ?, !) into chunks <= max_chars without truncation."""
+    cleaned = re.sub(r"\s+", " ", (text or "")).strip()
+    if not cleaned:
+        return []
+    if len(cleaned) <= max_chars:
+        return [cleaned]
+
+    sentences = [s.strip() for s in re.split(r"(?<=[।.!?])\s+", cleaned) if s.strip()]
+    chunks: list[str] = []
+    buf = ""
+    for sent in sentences:
+        if len(sent) > max_chars:
+            if buf:
+                chunks.append(buf)
+                buf = ""
+            # Split long sentence on word boundaries without losing trailing words
+            words = sent.split(" ")
+            sub = ""
+            for w in words:
+                if len(sub) + len(w) + 1 <= max_chars:
+                    sub = f"{sub} {w}".strip()
+                else:
+                    if sub:
+                        chunks.append(sub)
+                    sub = w
+            if sub:
+                buf = sub
+            continue
+
+        if len(buf) + len(sent) + 1 <= max_chars:
+            buf = f"{buf} {sent}".strip()
+        else:
+            if buf:
+                chunks.append(buf)
+            buf = sent
+    if buf:
+        chunks.append(buf)
+    return chunks
+
+
+def _probe_wav_duration(path: str) -> float:
+    """Measure WAV duration via ffprobe."""
+    if not path or not os.path.isfile(path):
+        return 0.0
+    try:
+        out = subprocess.check_output(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", path],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        return max(0.0, float(out))
+    except Exception:
+        return 0.0
+
+_JSON_TECH_KEYS_RE = re.compile(
+    r'\b(?:video_title|marathi_narration|narration|wiki_image_search|map_location|custom_image_url|chapters|branding|theme|scene|null)\b',
+    re.IGNORECASE,
+)
+
+
+def sanitize_tts_text(text: str) -> str:
+    """Strip accidental markdown fences, JSON braces/brackets, and technical keys."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"```(?:json)?", " ", text, flags=re.IGNORECASE)
+    cleaned = cleaned.replace("```", " ")
+    cleaned = re.sub(r"[{}\[\]\"]", " ", cleaned)
+    cleaned = _JSON_TECH_KEYS_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"\s*[:;,]\s*", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def _create_silence_wav(output_path: str, seconds: int = 3) -> str:
+    """Generate a fallback silent WAV file."""
+    subprocess.run(
+        [
+            "ffmpeg", "-f", "lavfi", "-i", "anullsrc=r=22050:cl=mono",
+            "-t", str(seconds), "-y", output_path,
+        ],
+        check=True,
+    )
+    return output_path
+
+
+def _synthesize_edge_tts(text: str, output_path: str, voice: str = DEFAULT_EDGE_VOICE) -> bool:
+    """Synthesize Marathi speech via edge-tts and convert to WAV."""
+    try:
+        import edge_tts
+    except ImportError:
+        print("edge-tts package not installed; skipping edge-tts fallback.")
+        return False
+
+    mp3_path = f"{output_path}.edge.mp3"
+    try:
+        async def _run() -> None:
+            communicate = edge_tts.Communicate(text, voice)
+            await communicate.save(mp3_path)
+
+        asyncio.run(_run())
+        if os.path.isfile(mp3_path) and os.path.getsize(mp3_path) > 0:
+            subprocess.run(
+                ["ffmpeg", "-i", mp3_path, "-ar", "22050", "-ac", "1", "-y", output_path],
+                check=True,
+            )
+            os.remove(mp3_path)
+            print(f"Generated edge-tts fallback audio ({voice}) -> {output_path}")
+            return True
+    except Exception as exc:
+        print(f"edge-tts fallback failed: {exc}")
+    finally:
+        if os.path.isfile(mp3_path):
+            try:
+                os.remove(mp3_path)
+            except OSError:
+                pass
+    return False
+
+
+def resolve_ugc_speaker(
+    speaker_slot: str = "primary",
+    explicit_speaker: str | None = None,
+    ugc_config: dict | None = None,
+    default_speaker: str | None = None,
+) -> str:
+    """Resolve primary vs secondary Sarvam voice speaker for ugc_clone duo banter."""
+    if explicit_speaker and str(explicit_speaker).strip():
+        return str(explicit_speaker).strip()
+
+    cfg = ugc_config if isinstance(ugc_config, dict) else {}
+    primary_av = cfg.get("primary_avatar") if isinstance(cfg.get("primary_avatar"), dict) else {}
+    secondary_av = cfg.get("secondary_avatar") if isinstance(cfg.get("secondary_avatar"), dict) else {}
+
+    primary_voice = (
+        str(primary_av.get("voice_speaker") or default_speaker or os.environ.get("SARVAM_SPEAKER") or DEFAULT_SARVAM_SPEAKER).strip()
+        or DEFAULT_SARVAM_SPEAKER
+    )
+    if str(speaker_slot or "primary").strip().lower() == "secondary":
+        sec_voice = str(secondary_av.get("voice_speaker") or "").strip()
+        if sec_voice:
+            return sec_voice
+        return "kavya" if primary_voice.lower() == "shubh" else "shubh"
+    return primary_voice
+
+
+def resolve_tts_model_and_speaker(
+    tts_model: str | None = None,
+    speaker: str | None = None,
+) -> tuple[str, str]:
+    """Resolve Sarvam TTS model & speaker with bulbul:v4-flash support and bulbul:v3 fallback."""
+    chosen_speaker = (
+        (speaker or os.environ.get("SARVAM_SPEAKER") or DEFAULT_SARVAM_SPEAKER).strip()
+        or DEFAULT_SARVAM_SPEAKER
+    )
+    raw_model = (
+        (tts_model or os.environ.get("SARVAM_TTS_MODEL") or os.environ.get("SARVAM_MODEL") or "").strip()
+    )
+    if raw_model:
+        return raw_model, chosen_speaker
+    # Default safely to bulbul:v4-flash when a v4 persona ID is supplied, else bulbul:v3
+    if chosen_speaker.lower() not in CLASSIC_V3_SPEAKERS:
+        return V4_SARVAM_MODEL, chosen_speaker
+    return DEFAULT_SARVAM_MODEL, chosen_speaker
+
+
+def _request_sarvam_chunks(
+    chunks: list[str],
+    output_path: str,
+    key: str,
+    lang_code: str,
+    speaker: str,
+    model: str,
+    label: str,
+) -> bool:
+    headers = {"api-subscription-key": key, "Content-Type": "application/json"}
+    chunk_paths: list[str] = []
+    for idx, chunk in enumerate(chunks):
+        chunk_path = output_path if len(chunks) == 1 else f"{output_path}.part{idx}.wav"
+        payload = {
+            "inputs": [chunk],
+            "target_language_code": lang_code,
+            "speaker": speaker,
+            "pitch": 0,
+            "pace": 1.0,
+            "loudness": 1.5,
+            "speech_sample_rate": 22050,
+            "enable_preprocessing": True,
+            "model": model,
+        }
+        print(
+            f"Requesting Sarvam TTS for {label} part {idx + 1}/{len(chunks)} "
+            f"(model={model}, speaker={speaker}, chars={len(chunk)})..."
+        )
+        try:
+            response = requests.post(SARVAM_TTS_URL, json=payload, headers=headers, timeout=30)
+            print(f"Sarvam TTS {label} HTTP status: {response.status_code}")
+            if response.status_code == 200:
+                audios = response.json().get("audios") or []
+                if audios:
+                    with open(chunk_path, "wb") as fh:
+                        fh.write(base64.b64decode(audios[0]))
+                    chunk_paths.append(chunk_path)
+                    continue
+                print(f"Sarvam API 200 response missing 'audios': {response.text}")
+            else:
+                print(f"Sarvam API error ({response.status_code}) for {label}: {response.text}")
+        except Exception as exc:
+            print(f"Sarvam TTS request failed for {label}: {exc}")
+        return False
+
+    if chunk_paths:
+        if len(chunk_paths) > 1:
+            list_file = f"{output_path}.parts.txt"
+            with open(list_file, "w", encoding="utf-8") as lf:
+                for cp in chunk_paths:
+                    lf.write(f"file '{os.path.abspath(cp)}'\n")
+            subprocess.run(
+                [
+                    "ffmpeg", "-f", "concat", "-safe", "0", "-i", list_file,
+                    "-ar", "22050", "-ac", "1", "-c:a", "pcm_s16le", "-y", output_path,
+                ],
+                check=True,
+            )
+        dur = _probe_wav_duration(output_path)
+        print(f"Generated Sarvam TTS for {label} ({model}/{speaker}, chunks={len(chunk_paths)}, dur={dur:.2f}s) -> {output_path}")
+        return True
+    return False
+
+
+def synthesize_marathi_tts(
+    text: str,
+    output_path: str,
+    api_key: str | None = None,
+    lang_code: str = "mr-IN",
+    label: str = "audio",
+    tts_model: str | None = None,
+    speaker: str | None = None,
+    speaker_slot: str = "primary",
+    ugc_config: dict | None = None,
+    pronunciation_overrides: dict[str, str] | None = None,
+) -> str:
+    """Generate Marathi WAV audio via Sarvam AI (bulbul:v4-flash / bulbul:v3), falling back to edge-tts then silence."""
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+
+    cleaned_input = sanitize_tts_text(text or "")
+    cleaned_input = normalize_text_for_tts(cleaned_input, language=lang_code, custom_overrides=pronunciation_overrides)
+    if not cleaned_input:
+        print(f"WARNING: Empty narration for {label}; using 3s fallback silence.")
+        return _create_silence_wav(output_path, seconds=3)
+    text = cleaned_input
+
+    key = (api_key if api_key is not None else os.environ.get("SARVAM_API_KEY", "")).strip()
+    effective_speaker = (
+        resolve_ugc_speaker(speaker_slot=speaker_slot, explicit_speaker=speaker, ugc_config=ugc_config)
+        if (ugc_config is not None or str(speaker_slot).lower() == "secondary")
+        else speaker
+    )
+    model, resolved_speaker = resolve_tts_model_and_speaker(tts_model=tts_model, speaker=effective_speaker)
+
+    if key:
+        chunks = _split_tts_chunks(text.strip(), MAX_SARVAM_CHUNK_CHARS)
+
+        if _request_sarvam_chunks(chunks, output_path, key, lang_code, resolved_speaker, model, label):
+            return output_path
+
+        # Graceful fallback to bulbul:v3 with classic speaker if v4-flash failed
+        if model != DEFAULT_SARVAM_MODEL:
+            fb_speaker = resolved_speaker if resolved_speaker.lower() in CLASSIC_V3_SPEAKERS else "shubh"
+            print(f"Falling back from {model} to {DEFAULT_SARVAM_MODEL} (speaker={fb_speaker}) for {label}...")
+            if _request_sarvam_chunks(chunks, output_path, key, lang_code, fb_speaker, DEFAULT_SARVAM_MODEL, label):
+                return output_path
+    else:
+        print(f"WARNING: SARVAM_API_KEY is missing for {label}; trying edge-tts fallback.")
+
+    if _synthesize_edge_tts(text.strip(), output_path):
+        return output_path
+
+    print(f"WARNING: All TTS providers failed for {label}; using 3s fallback silence.")
+    return _create_silence_wav(output_path, seconds=3)
+
+
+def tighten_wav_silence(wav_path: str, out_path: str | None = None) -> str:
+    """Apply gentle FFmpeg silenceremove for zack_explainer pacing without clipping syllables."""
+    if not wav_path or not os.path.isfile(wav_path):
+        return wav_path
+    target = out_path or f"{wav_path}.tight.wav"
+    try:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                wav_path,
+                "-af",
+                "silenceremove=stop_periods=-1:stop_duration=0.22:stop_threshold=-42dB",
+                target,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if os.path.isfile(target) and os.path.getsize(target) > 1024:
+            if out_path is None:
+                os.replace(target, wav_path)
+                return wav_path
+            return target
+    except Exception as exc:
+        print(f"Silence tightening skipped ({exc})")
+    return wav_path
+
+
+def generate_audio(text: str, output_path: str, lang_code: str = "mr-IN") -> str:
+    """CLI-compatible wrapper for generating Marathi TTS audio."""
+    return synthesize_marathi_tts(text, output_path, lang_code=lang_code, label="cli")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 3:
+        print("Usage: python3 tts_sarvam.py <text> <output_path> [lang_code]")
+        sys.exit(1)
+
+    text_input = sys.argv[1]
+    out_file = sys.argv[2]
+    lang = sys.argv[3] if len(sys.argv) > 3 else "mr-IN"
+    generate_audio(text_input, out_file, lang)

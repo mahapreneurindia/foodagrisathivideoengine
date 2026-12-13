@@ -1,0 +1,13 @@
+skia-python==128.0b9
+numpy>=1.20.0
+pillow>=9.0.0
+supabase>=2.0.0
+requests>=2.28.0
+sarvamai>=0.1.0
+edge-tts
+uharfbuzz
+python-pptx
+playwright>=1.45.0
+faster-whisper>=1.0.3
+yt-dlp
+opencv-python-headless

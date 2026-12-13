@@ -1,0 +1,1723 @@
+"""2D Explainer Animation compositor orchestrating HyperFrames, lip-sync, micro-SFX, and FFmpeg xfade."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageDraw, ImageFont
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from overlay_renderer import stitch_scenes_with_xfade  # noqa: E402
+
+from engine.audio_master import master_audio_ebu_r128
+from engine.audio_mixer import mix_2d_audio_with_micro_sfx
+from engine.character_rig import resolve_character_dna
+from engine.hyperframes_bridge import render_hyperframes_scene
+from engine.lip_sync import extract_mouth_cues
+from engine.playwright_2d_renderer import (
+    Playwright2DSession,
+    build_outro_html,
+    build_scene_html,
+    resolve_platform_target,
+    resolve_visual_preset,
+)
+from engine.shot_planner import plan_25d_cutaway_shots, plan_2d_shots, plan_ugc_clone_shots
+from engine.website_snapshot import capture_website_snapshot
+from engine.ugc_clone import (
+    cleanup_staged_audio,
+    download_product_media,
+    generate_ugc_avatar_clip,
+    resolve_avatar_for_scene,
+    stage_audio_to_supabase,
+)
+from engine.tts_sarvam import synthesize_marathi_tts
+from engine.word_aligner import align_scene_words, align_words_to_audio, extract_keyterms, export_words_to_srt
+
+
+def _draw_theme_gradient(width: int, height: int, bg_top: tuple, bg_bottom: tuple) -> Image.Image:
+    base = Image.new("RGBA", (width, height), (*bg_top[:3], 255))
+    draw = ImageDraw.Draw(base)
+    r1, g1, b1 = bg_top[:3]
+    r2, g2, b2 = bg_bottom[:3]
+    for y in range(0, height, 4):
+        t = y / max(1, height - 1)
+        r = int(r1 + (r2 - r1) * t)
+        g = int(g1 + (g2 - g1) * t)
+        b = int(b1 + (b2 - b1) * t)
+        draw.rectangle([0, y, width, min(height, y + 4)], fill=(r, g, b, 255))
+    return base
+
+
+def _draw_2d_backdrop_layer(
+    img: Image.Image,
+    shot: dict[str, Any],
+    theme: dict[str, Any],
+) -> None:
+    """Draw stylized 2D vector shapes behind the Skia/HarfBuzz text layer."""
+    w, h = img.size
+    draw = ImageDraw.Draw(img, "RGBA")
+    accent = tuple(theme.get("accent", (245, 158, 11))[:3])
+    card_bg = tuple(theme.get("card_bg", (15, 39, 72))[:3])
+    shot_type = str(shot.get("shot_type") or "2d_character_presenter")
+
+    # Subtle dot/grid texture
+    step = max(48, w // 18)
+    for gx in range(step, w, step):
+        for gy in range(step, h, step):
+            draw.ellipse([gx - 2, gy - 2, gx + 2, gy + 2], fill=(*accent, 28))
+
+    # Decorative geometric shapes per 2D shot type
+    if shot_type == "2d_whiteboard_sketch":
+        pad_x = int(w * 0.06)
+        pad_y = int(h * 0.14)
+        draw.rounded_rectangle(
+            [pad_x, pad_y, w - pad_x, h - pad_y],
+            radius=28,
+            fill=(255, 253, 247, 235),
+            outline=(*accent, 220),
+            width=5,
+        )
+    elif shot_type == "2d_parallax_story":
+        horizon_y = int(h * 0.68)
+        draw.pieslice(
+            [int(w * 0.65), int(h * 0.12), int(w * 0.85), int(h * 0.12) + int(w * 0.2)],
+            0,
+            360,
+            fill=(*accent, 55),
+        )
+        draw.polygon(
+            [(0, h), (0, horizon_y), (int(w * 0.35), int(h * 0.56)), (int(w * 0.72), horizon_y + 20), (w, int(h * 0.60)), (w, h)],
+            fill=(*card_bg, 210),
+        )
+        draw.polygon(
+            [(0, h), (0, int(h * 0.78)), (int(w * 0.45), int(h * 0.70)), (w, int(h * 0.80)), (w, h)],
+            fill=(*accent, 45),
+        )
+    elif shot_type == "2d_data_chart":
+        cx = int(w * 0.5)
+        cy = int(h * 0.44)
+        r = int(min(w, h) * 0.22)
+        draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(*card_bg, 225), outline=(*accent, 230), width=18)
+        inner_r = int(r * 0.56)
+        draw.ellipse([cx - inner_r, cy - inner_r, cx + inner_r, cy + inner_r], fill=(*tuple(theme.get("bg_top", (11, 31, 58))[:3]), 245))
+    elif shot_type == "2d_process_flowchart":
+        steps = shot.get("steps") or ["पायरी १", "पायरी २", "पायरी ३"]
+        n = min(4, max(2, len(steps)))
+        box_w = int(w * 0.76)
+        box_x = (w - box_w) // 2
+        start_y = int(h * 0.22)
+        gap = int(h * 0.14)
+        for i in range(n):
+            by = start_y + i * gap
+            draw.rounded_rectangle(
+                [box_x, by, box_x + box_w, by + int(gap * 0.72)],
+                radius=20,
+                fill=(*card_bg, 215),
+                outline=(*accent, 190),
+                width=3,
+            )
+            draw.ellipse(
+                [box_x + 18, by + 18, box_x + 58, by + 58],
+                fill=(*accent, 255),
+            )
+    else:
+        # 2d_character_presenter / stat_counter_roll / cta_endcard
+        cx = int(w * 0.22) if w > h else int(w * 0.50)
+        cy = int(h * 0.56) if w > h else int(h * 0.34)
+        r = int(min(w, h) * 0.16)
+        draw.ellipse([cx - r - 18, cy - r - 18, cx + r + 18, cy + r + 18], fill=(*accent, 35))
+        draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(*card_bg, 225), outline=(*accent, 210), width=4)
+        # Stylized character head + shoulders silhouette
+        hr = int(r * 0.34)
+        draw.ellipse([cx - hr, cy - int(r * 0.48), cx + hr, cy - int(r * 0.48) + hr * 2], fill=(*accent, 235))
+        draw.pieslice([cx - int(r * 0.62), cy + int(r * 0.05), cx + int(r * 0.62), cy + int(r * 1.1)], 180, 360, fill=(*accent, 200))
+
+
+def _resolve_2d_font_paths() -> tuple[str | None, str | None]:
+    """Resolve Noto Sans Devanagari Bold & Regular font paths with explicit logging."""
+    bold_candidates = (
+        "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
+        "/tmp/video-job/Mukta-Bold.ttf",
+        "/usr/share/fonts/truetype/lohit-devanagari/Lohit-Devanagari.ttf",
+        "C:/Windows/Fonts/NirmalaB.ttf",
+        "C:/Windows/Fonts/Nirmala.ttf",
+    )
+    reg_candidates = (
+        "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
+        "/tmp/video-job/Mukta-Bold.ttf",
+        "/usr/share/fonts/truetype/lohit-devanagari/Lohit-Devanagari.ttf",
+        "C:/Windows/Fonts/Nirmala.ttf",
+    )
+    bold_path = next((p for p in bold_candidates if os.path.isfile(p)), None)
+    reg_path = next((p for p in reg_candidates if os.path.isfile(p)), None)
+    if not bold_path or not reg_path:
+        try:
+            fc = subprocess.check_output(
+                ["fc-match", "Noto Sans Devanagari", "-f", "%{file}"], text=True, timeout=5
+            ).strip()
+            if fc and os.path.isfile(fc):
+                bold_path = bold_path or fc
+                reg_path = reg_path or fc
+        except Exception as exc:
+            print(f"[2D Font] fc-match lookup skipped: {exc}")
+    print(f"[2D Font] Resolved bold={bold_path or 'default'} regular={reg_path or 'default'}")
+    return bold_path, reg_path
+
+
+def _load_2d_font(path: str | None, size: int) -> ImageFont.ImageFont:
+    if path and os.path.isfile(path):
+        try:
+            return ImageFont.truetype(path, size)
+        except Exception as exc:
+            print(f"[2D Font] Failed loading {path}: {exc}")
+    return ImageFont.load_default()
+
+
+def _wrap_2d_text(text: str, font: ImageFont.ImageFont, max_width: int, max_lines: int = 3) -> list[str]:
+    words = (text or "").split()
+    if not words:
+        return []
+    dummy = Image.new("RGB", (10, 10))
+    draw = ImageDraw.Draw(dummy)
+    lines: list[str] = []
+    cur = words[0]
+    for w in words[1:]:
+        cand = f"{cur} {w}"
+        bbox = draw.textbbox((0, 0), cand, font=font)
+        if (bbox[2] - bbox[0]) <= max_width:
+            cur = cand
+        else:
+            lines.append(cur)
+            cur = w
+            if len(lines) >= max_lines:
+                return lines
+    lines.append(cur)
+    return lines[:max_lines]
+
+
+def _render_fallback_2d_scene_mp4(
+    shot: dict[str, Any],
+    theme: dict[str, Any],
+    duration: float,
+    width: int,
+    height: int,
+    out_mp4: str,
+    work_dir: str,
+    skia_img_path: str | None = None,
+    caption_phrases: list[dict[str, Any]] | None = None,
+    brand_kit: dict[str, Any] | None = None,
+    sample_png_out: str | None = None,
+) -> str:
+    """Render animated 2D scene MP4 with Devanagari cards, stat badges, subtitles, and motion."""
+    idx = int(shot.get("scene_index", shot.get("index", 0)))
+    bg_top = tuple(theme.get("bg_top", (11, 31, 58)))
+    bg_bottom = tuple(theme.get("bg_bottom", (7, 20, 40)))
+    accent = tuple(theme.get("accent", (245, 158, 11))[:3])
+    card_bg = tuple(theme.get("card_bg", (15, 39, 72))[:3])
+    stat_bg = tuple(theme.get("stat_bg", accent)[:3])
+    stat_fg = tuple(theme.get("stat_fg", (11, 31, 58))[:3])
+    is_portrait = height > width
+
+    bold_path, reg_path = _resolve_2d_font_paths()
+    pill_font = _load_2d_font(bold_path, 24 if is_portrait else 26)
+    title_font = _load_2d_font(bold_path, 44 if is_portrait else 48)
+    body_font = _load_2d_font(reg_path, 30 if is_portrait else 32)
+    cap_font = _load_2d_font(bold_path, 32 if is_portrait else 34)
+
+    title_txt = str(shot.get("title") or shot.get("scene_title") or shot.get("scene") or f"प्रकरण {idx + 1}").strip()
+    stat_txt = str(shot.get("highlight_stat") or shot.get("stat") or "").strip()
+    header_txt = str((brand_kit or {}).get("brand_name") or theme.get("header_pill") or "माहिती अपडेट").strip()
+    raw_bullets = shot.get("bullets") or shot.get("points") or shot.get("steps") or []
+    if not raw_bullets and shot.get("narration"):
+        import re as _re
+        raw_bullets = [s.strip() for s in _re.split(r"(?<=[।.!?])\s+|\s*[।]\s*", str(shot["narration"])) if s.strip()][:3]
+    bullets = [str(b).strip() for b in raw_bullets if str(b).strip()][:3]
+
+    base_bg = _draw_theme_gradient(width, height, bg_top, bg_bottom)
+    _draw_2d_backdrop_layer(base_bg, shot, theme)
+
+    if skia_img_path and os.path.exists(skia_img_path):
+        try:
+            fg = Image.open(skia_img_path).convert("RGBA")
+            if fg.size != (width, height):
+                fg = fg.resize((width, height), Image.Resampling.LANCZOS)
+            base_bg = Image.alpha_composite(base_bg, fg)
+        except Exception as exc:
+            print(f"Skia composite warning on 2D scene {idx}: {exc}")
+
+    # Card region layout
+    if is_portrait:
+        card_x, card_y, card_w, card_h = int(width * 0.07), int(height * 0.50), int(width * 0.86), int(height * 0.28)
+    else:
+        card_x, card_y, card_w, card_h = int(width * 0.38), int(height * 0.16), int(width * 0.56), int(height * 0.62)
+
+    fps = 30
+    total_frames = max(45, int(round(max(1.5, duration) * fps)))
+    err_log = f"{out_mp4}.ffmpeg.log"
+    err_fh = open(err_log, "wb")
+    proc = subprocess.Popen(
+        [
+            "ffmpeg", "-y",
+            "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{width}x{height}", "-r", str(fps), "-i", "-",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an", out_mp4,
+        ],
+        stdin=subprocess.PIPE,
+        stderr=err_fh,
+    )
+    assert proc.stdin is not None
+
+    try:
+        for f_idx in range(total_frames):
+            t_sec = f_idx / float(fps)
+            enter_t = min(1.0, t_sec / 0.45)
+            y_slide = int((1.0 - (1.0 - enter_t) ** 3) * 0 + (1.0 - enter_t) * 28)
+
+            frame = base_bg.copy()
+            draw = ImageDraw.Draw(frame, "RGBA")
+
+            # Top progress bar
+            prog_w = int(width * min(1.0, (f_idx + 1) / float(total_frames)))
+            draw.rectangle([0, 0, width, 6], fill=(255, 255, 255, 45))
+            draw.rectangle([0, 0, prog_w, 6], fill=(*accent, 255))
+
+            # Top-left header pill
+            hx, hy = int(width * 0.06), 34
+            hb = draw.textbbox((0, 0), header_txt, font=pill_font)
+            hw = (hb[2] - hb[0]) + 44
+            draw.rounded_rectangle([hx, hy, hx + hw, hy + 48], radius=24, fill=(15, 23, 42, 220), outline=(*accent, 230), width=2)
+            draw.text((hx + 22, hy + 10), header_txt, fill=(255, 255, 255, 255), font=pill_font)
+
+            # Main info card
+            cy = card_y + y_slide
+            draw.rounded_rectangle([card_x, cy, card_x + card_w, cy + card_h], radius=24, fill=(*card_bg, 235), outline=(*accent, 220), width=3)
+            tx = card_x + 32
+            ty = cy + 28
+            inner_w = card_w - 64
+
+            if stat_txt:
+                sb = draw.textbbox((0, 0), stat_txt, font=pill_font)
+                sw = (sb[2] - sb[0]) + 36
+                draw.rounded_rectangle([tx, ty, tx + sw, ty + 42], radius=21, fill=(*stat_bg, 255))
+                draw.text((tx + 18, ty + 8), stat_txt, fill=(*stat_fg, 255), font=pill_font)
+                ty += 56
+
+            for ln in _wrap_2d_text(title_txt, title_font, inner_w, max_lines=2):
+                draw.text((tx, ty), ln, fill=(255, 255, 255, 255), font=title_font)
+                ty += 54 if is_portrait else 58
+
+            ty += 12
+            for b_idx, b_txt in enumerate(bullets):
+                if t_sec < b_idx * 0.35:
+                    continue
+                for ln in _wrap_2d_text(f"• {b_txt}", body_font, inner_w, max_lines=2):
+                    if ty + 38 < cy + card_h - 16:
+                        draw.text((tx, ty), ln, fill=(226, 232, 240, 245), font=body_font)
+                        ty += 38 if is_portrait else 42
+
+            # Bottom synchronized subtitle bar
+            active_cap = ""
+            if caption_phrases:
+                for p in caption_phrases:
+                    if float(p.get("start", 0)) <= t_sec <= float(p.get("end", 9999)):
+                        active_cap = str(p.get("text") or "").strip()
+                        break
+                if not active_cap:
+                    active_cap = str(caption_phrases[-1].get("text") or "").strip()
+            elif shot.get("narration"):
+                active_cap = str(shot["narration"]).strip()
+
+            if active_cap:
+                cap_lines = _wrap_2d_text(active_cap, cap_font, int(width * 0.82), max_lines=2)
+                if cap_lines:
+                    max_lw = max((draw.textbbox((0, 0), ln, font=cap_font)[2] - draw.textbbox((0, 0), ln, font=cap_font)[0]) for ln in cap_lines)
+                    box_w = min(int(width * 0.88), max_lw + 56)
+                    box_h = len(cap_lines) * 44 + 28
+                    bx = (width - box_w) // 2
+                    by = int(height * 0.84) if is_portrait else (height - box_h - 44)
+                    draw.rounded_rectangle([bx, by, bx + box_w, by + box_h], radius=18, fill=(10, 15, 28, 225), outline=(*accent, 160), width=2)
+                    for li, ln in enumerate(cap_lines):
+                        lw = draw.textbbox((0, 0), ln, font=cap_font)[2] - draw.textbbox((0, 0), ln, font=cap_font)[0]
+                        draw.text(((width - lw) // 2, by + 12 + li * 44), ln, fill=(255, 255, 255, 255), font=cap_font)
+
+            if sample_png_out and f_idx == min(total_frames - 1, 20):
+                frame.convert("RGB").save(sample_png_out, "PNG")
+
+            try:
+                proc.stdin.write(frame.tobytes())
+            except BrokenPipeError:
+                break
+
+        try:
+            proc.stdin.flush()
+            proc.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass
+        rc = proc.wait()
+        err_fh.close()
+        if rc != 0:
+            err_txt = Path(err_log).read_text(encoding="utf-8", errors="replace")[-500:] if os.path.isfile(err_log) else ""
+            raise RuntimeError(f"2D fallback FFmpeg failed (rc={rc}): {err_txt}")
+        if os.path.isfile(err_log):
+            try:
+                os.remove(err_log)
+            except OSError:
+                pass
+    finally:
+        try:
+            err_fh.close()
+        except Exception:
+            pass
+    return out_mp4
+
+
+def _render_ugc_fullscreen_mp4(
+    avatar_mp4: str,
+    duration: float,
+    width: int,
+    height: int,
+    out_mp4: str,
+) -> str:
+    """Scale/center-crop fal.ai avatar MP4 to target canvas, mute raw audio, pad/trim to duration."""
+    dur = max(1.5, float(duration))
+    vf = (
+        f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+        f"crop={width}:{height},fps=30,"
+        f"tpad=stop_mode=clone:stop_duration={dur:.3f},"
+        f"trim=duration={dur:.3f},setpts=PTS-STARTPTS,format=yuv420p"
+    )
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-i", avatar_mp4,
+            "-vf", vf,
+            "-c:v", "libx264", "-preset", "fast", "-crf", "22",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an",
+            out_mp4,
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return out_mp4
+
+
+def _prepare_proof_visual_mp4(
+    shot: dict[str, Any],
+    theme: dict[str, Any],
+    duration: float,
+    proof_w: int,
+    proof_h: int,
+    out_mp4: str,
+    work_dir: str,
+    product_media_path: str | None = None,
+    skia_img_path: str | None = None,
+) -> str:
+    """Prepare proof-half visual from product_media_url (MP4/image) or 2D/2.5D fallback."""
+    dur = max(1.5, float(duration))
+    if product_media_path and os.path.isfile(product_media_path):
+        ext = os.path.splitext(product_media_path)[1].lower()
+        if ext == ".mp4":
+            vf = (
+                f"scale={proof_w}:{proof_h}:force_original_aspect_ratio=increase,"
+                f"crop={proof_w}:{proof_h},fps=30,"
+                f"tpad=stop_mode=clone:stop_duration={dur:.3f},"
+                f"trim=duration={dur:.3f},setpts=PTS-STARTPTS,format=yuv420p"
+            )
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-i", product_media_path, "-vf", vf,
+                    "-c:v", "libx264", "-preset", "fast", "-crf", "22",
+                    "-pix_fmt", "yuv420p", "-an", out_mp4,
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return out_mp4
+        total_frames = max(45, int(round(dur * 30)))
+        vf = (
+            f"scale={proof_w * 2}:{proof_h * 2}:force_original_aspect_ratio=increase,"
+            f"crop={proof_w * 2}:{proof_h * 2},"
+            f"zoompan=z='min(zoom+0.0008,1.08)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+            f"d={total_frames}:s={proof_w}x{proof_h}:fps=30,format=yuv420p"
+        )
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-loop", "1", "-i", product_media_path, "-t", f"{dur:.3f}",
+                "-vf", vf, "-c:v", "libx264", "-preset", "fast", "-crf", "22",
+                "-pix_fmt", "yuv420p", "-an", out_mp4,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return out_mp4
+
+    return _render_fallback_2d_scene_mp4(
+        shot=shot,
+        theme=theme,
+        duration=dur,
+        width=proof_w,
+        height=proof_h,
+        out_mp4=out_mp4,
+        work_dir=work_dir,
+        skia_img_path=skia_img_path,
+    )
+
+
+def _render_ugc_split_screen_mp4(
+    avatar_mp4: str,
+    proof_mp4: str,
+    duration: float,
+    width: int,
+    height: int,
+    accent_hex: str,
+    split_ratio: float,
+    out_mp4: str,
+) -> str:
+    """Composite avatar + 4px accent divider + proof visual in 9:16 vstack or 16:9 hstack."""
+    dur = max(1.5, float(duration))
+    div_px = 4
+    color_hex = "0x" + (accent_hex or "#F59E0B").lstrip("#")
+    is_portrait = height > width
+
+    if is_portrait:
+        ratio = max(0.35, min(0.55, float(split_ratio or 0.45)))
+        top_h = int(round((height - div_px) * ratio))
+        top_h -= top_h % 2
+        bot_h = height - div_px - top_h
+        bot_h -= bot_h % 2
+        div_h = height - top_h - bot_h
+        fc = (
+            f"[0:v]scale={width}:{top_h}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{top_h},fps=30,tpad=stop_mode=clone:stop_duration={dur:.3f},trim=duration={dur:.3f},setpts=PTS-STARTPTS[top];"
+            f"[1:v]scale={width}:{bot_h}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{bot_h},fps=30,tpad=stop_mode=clone:stop_duration={dur:.3f},trim=duration={dur:.3f},setpts=PTS-STARTPTS[bot];"
+            f"color=c={color_hex}:s={width}x{div_h}:d={dur:.3f}[div];"
+            f"[top][div][bot]vstack=inputs=3,format=yuv420p[vout]"
+        )
+    else:
+        ratio = max(0.35, min(0.50, float(split_ratio or 0.42)))
+        left_w = int(round((width - div_px) * ratio))
+        left_w -= left_w % 2
+        right_w = width - div_px - left_w
+        right_w -= right_w % 2
+        div_w = width - left_w - right_w
+        fc = (
+            f"[0:v]scale={left_w}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={left_w}:{height},fps=30,tpad=stop_mode=clone:stop_duration={dur:.3f},trim=duration={dur:.3f},setpts=PTS-STARTPTS[lft];"
+            f"[1:v]scale={right_w}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={right_w}:{height},fps=30,tpad=stop_mode=clone:stop_duration={dur:.3f},trim=duration={dur:.3f},setpts=PTS-STARTPTS[rgt];"
+            f"color=c={color_hex}:s={div_w}x{height}:d={dur:.3f}[div];"
+            f"[lft][div][rgt]hstack=inputs=3,format=yuv420p[vout]"
+        )
+
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-i", avatar_mp4, "-i", proof_mp4,
+            "-filter_complex", fc, "-map", "[vout]",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "22",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an",
+            out_mp4,
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return out_mp4
+
+
+def render_ugc_clone_video(
+    timeline_items: list[dict[str, Any]],
+    audio_files: list[str],
+    theme_name: str,
+    theme: dict[str, Any],
+    canvas_w: int,
+    canvas_h: int,
+    work_dir: str,
+    master_audio_path: str,
+    output_mp4: str,
+    ugc_config: dict[str, Any],
+    fal_api_key: str,
+    job_id: str = "default",
+    bgm_enabled: bool = True,
+    brand_kit: dict[str, Any] | None = None,
+    pacing_preset: str = "standard",
+) -> dict[str, Any]:
+    """Orchestrate ugc_clone mode (LatentSync / Kling Avatar v2 + split-screen + fallback)."""
+    os.makedirs(work_dir, exist_ok=True)
+    chapters = []
+    for item in timeline_items:
+        scene_raw = item.get("scene")
+        scene_dict = scene_raw if isinstance(scene_raw, dict) else (item.get("scene_data") or {})
+        scene_title = scene_raw if isinstance(scene_raw, str) else scene_dict.get("title", "")
+        chapters.append(
+            {
+                **scene_dict,
+                "narration": item.get("narration", ""),
+                "title": item.get("title") or scene_title or "",
+                "highlight_stat": item.get("highlight_stat") or "",
+                "duration": float(item.get("duration") or 4.0),
+            }
+        )
+
+    planned_shots = plan_ugc_clone_shots(chapters, theme_name, ugc_config=ugc_config, job_id=job_id)
+    caption_style = "center_pop" if pacing_preset == "zack_explainer" else "lower_third"
+    accent_hex = (brand_kit or {}).get("accent_hex") or "#F59E0B"
+    split_ratio = float(ugc_config.get("split_ratio") or (0.45 if canvas_h > canvas_w else 0.42))
+
+    scene_roles = {
+        str(
+            it.get("speaker_role")
+            or (it.get("scene_data") or {}).get("speaker")
+            or ""
+        ).strip().lower()
+        for it in timeline_items
+    }
+    has_multi_speaker = len(scene_roles & {"host", "expert"}) >= 2
+
+    scene_mp4s: list[str] = []
+    durations: list[float] = []
+    staged_objects: list[str] = []
+    avatar_scenes = 0
+    fallback_scenes = 0
+    total_duration = 0.0
+
+    try:
+        for idx, item in enumerate(timeline_items):
+            shot = planned_shots[idx] if idx < len(planned_shots) else planned_shots[-1]
+            dur = max(1.5, float(item.get("duration") or 4.0))
+            shot["duration"] = dur
+            shot["start_sec"] = round(total_duration, 3)
+            shot["end_sec"] = round(total_duration + dur, 3)
+            total_duration += dur
+            durations.append(dur)
+
+            audio_path = audio_files[idx] if idx < len(audio_files) else ""
+            narration_txt = str(
+            item.get("narration_script") or item.get("narration") or item.get("text") or ""
+        )
+            mouth_cues = extract_mouth_cues(audio_path, fps=15) if audio_path and os.path.exists(audio_path) else [0]
+            captions = [{"start": 0.0, "end": round(dur, 2), "text": narration_txt}]
+            extra_terms = [brand_kit.get("brand_name", "")] if isinstance(brand_kit, dict) and brand_kit.get("brand_name") else []
+            caption_phrases = align_scene_words(
+                audio_path=audio_path,
+                script_text=narration_txt,
+                keyterms=extract_keyterms(narration_txt, extra_terms=extra_terms),
+                duration_hint=dur,
+                caption_style=caption_style,
+            )
+            offset_ms = int(round(scene_start_sec * 1000.0))
+            global_caption_phrases: list[dict[str, Any]] = []
+            for ph in caption_phrases:
+                ph_st_ms = offset_ms + int(round(float(ph.get("start") or 0.0) * 1000.0))
+                ph_en_ms = offset_ms + int(round(float(ph.get("end") or 0.0) * 1000.0))
+                g_words: list[dict[str, Any]] = []
+                for w in (ph.get("words") or []):
+                    st_w = int(w["start_ms"]) if w.get("start_ms") is not None else int(round(float(w.get("start") or 0.0) * 1000.0))
+                    en_w = int(w["end_ms"]) if w.get("end_ms") is not None else int(round(float(w.get("end") or 0.0) * 1000.0))
+                    w_obj = {
+                        "word": str(w.get("word") or w.get("text") or "").strip(),
+                        "text": str(w.get("text") or w.get("word") or "").strip(),
+                        "start_ms": offset_ms + st_w,
+                        "end_ms": offset_ms + max(st_w + 40, en_w),
+                    }
+                    g_words.append(w_obj)
+                    global_srt_words.append(w_obj)
+                global_caption_phrases.append(
+                    {
+                        **ph,
+                        "start_ms": ph_st_ms,
+                        "end_ms": max(ph_st_ms + 80, ph_en_ms),
+                        "words": g_words,
+                    }
+                )
+
+            layout = shot.get("ugc_layout", "proof_only")
+            avatar_mp4: str | None = None
+            if layout in ("fullscreen", "split_screen") and fal_api_key:
+                avatar = resolve_avatar_for_scene(shot, ugc_config)
+                if avatar.get("media_url") and audio_path and os.path.isfile(audio_path):
+                    pub_audio_url, obj_path = stage_audio_to_supabase(audio_path, job_id=job_id, scene_index=idx)
+                    if obj_path:
+                        staged_objects.append(obj_path)
+                    if pub_audio_url:
+                        raw_av_mp4 = os.path.join(work_dir, f"ugc_avatar_{idx:02d}.mp4")
+                        avatar_mp4 = generate_ugc_avatar_clip(
+                            avatar=avatar,
+                            wav_path=audio_path,
+                            audio_url=pub_audio_url,
+                            out_mp4=raw_av_mp4,
+                            work_dir=work_dir,
+                            fal_api_key=fal_api_key,
+                        )
+
+            scene_mp4 = os.path.join(work_dir, f"scene_{idx:02d}_ugc.mp4")
+            if avatar_mp4 and layout == "fullscreen":
+                avatar_scenes += 1
+                _render_ugc_fullscreen_mp4(avatar_mp4, dur, canvas_w, canvas_h, scene_mp4)
+                scene_mp4s.append(scene_mp4)
+            elif avatar_mp4 and layout == "split_screen":
+                avatar_scenes += 1
+                prod_local = (
+                    download_product_media(shot.get("product_media_url", ""), work_dir, idx)
+                    if shot.get("product_media_url")
+                    else None
+                )
+                proof_mp4 = os.path.join(work_dir, f"ugc_proof_{idx:02d}.mp4")
+                proof_w = canvas_w if canvas_h > canvas_w else int(canvas_w * 0.58)
+                proof_h = int(canvas_h * 0.55) if canvas_h > canvas_w else canvas_h
+                _prepare_proof_visual_mp4(
+                    shot=shot,
+                    theme=theme,
+                    duration=dur,
+                    proof_w=proof_w - (proof_w % 2),
+                    proof_h=proof_h - (proof_h % 2),
+                    out_mp4=proof_mp4,
+                    work_dir=work_dir,
+                    product_media_path=prod_local,
+                    skia_img_path=item.get("skia_img"),
+                )
+                _render_ugc_split_screen_mp4(
+                    avatar_mp4=avatar_mp4,
+                    proof_mp4=proof_mp4,
+                    duration=dur,
+                    width=canvas_w,
+                    height=canvas_h,
+                    accent_hex=accent_hex,
+                    split_ratio=split_ratio,
+                    out_mp4=scene_mp4,
+                )
+                scene_mp4s.append(scene_mp4)
+            else:
+                # Proof-only or graceful fallback when FAL_API_KEY/avatar is unavailable
+                fallback_scenes += 1
+                hf_out, _vars_path = render_hyperframes_scene(
+                    shot=shot,
+                    theme=theme,
+                    duration=dur,
+                    width=canvas_w,
+                    height=canvas_h,
+                    out_mp4=scene_mp4,
+                    work_dir=work_dir,
+                    mouth_cues=mouth_cues,
+                    lip_sync_fps=15,
+                    captions=captions,
+                    caption_phrases=caption_phrases,
+                    caption_style=caption_style,
+                    brand_kit=brand_kit,
+                )
+                if hf_out:
+                    scene_mp4s.append(hf_out)
+                else:
+                    prod_local = (
+                        download_product_media(shot.get("product_media_url", ""), work_dir, idx)
+                        if shot.get("product_media_url")
+                        else None
+                    )
+                    _prepare_proof_visual_mp4(
+                        shot=shot,
+                        theme=theme,
+                        duration=dur,
+                        proof_w=canvas_w,
+                        proof_h=canvas_h,
+                        out_mp4=scene_mp4,
+                        work_dir=work_dir,
+                        product_media_path=prod_local,
+                        skia_img_path=item.get("skia_img"),
+                    )
+                    scene_mp4s.append(scene_mp4)
+    finally:
+        cleanup_staged_audio(staged_objects)
+
+    mixed_audio_path = os.path.join(work_dir, "master_ugc_mixed.wav")
+    final_audio = mix_2d_audio_with_micro_sfx(
+        narration_wav=master_audio_path,
+        planned_shots=planned_shots,
+        theme_name=theme_name,
+        total_duration=total_duration,
+        work_dir=work_dir,
+        out_wav=mixed_audio_path,
+        bgm_enabled=bgm_enabled,
+        pacing_preset=pacing_preset,
+    )
+
+    fade_sec = 0.15 if pacing_preset == "zack_explainer" else 0.35
+    stitch_scenes_with_xfade(
+        scene_mp4s=scene_mp4s,
+        durations=durations,
+        master_audio_wav=final_audio,
+        out_mp4=output_mp4,
+        fade_sec=fade_sec,
+    )
+
+    return {
+        "output_mp4": output_mp4,
+        "shots": len(planned_shots),
+        "avatar_scenes": avatar_scenes,
+        "fallback_scenes": fallback_scenes,
+        "total_duration": round(total_duration, 2),
+    }
+
+
+def splice_course_slates_onto_video(
+    body_mp4: str,
+    intro_mp4: str | None,
+    outro_mp4: str | None,
+    width: int,
+    height: int,
+    out_mp4: str,
+    work_dir: str,
+    fade_sec: float = 0.25,
+) -> str:
+    """Normalize and splice intro_slate.mp4 + body_mp4 + outro_bridge.mp4 with 0.25s xfade & loudnorm."""
+    segments = [p for p in (intro_mp4, body_mp4, outro_mp4) if p and os.path.isfile(p)]
+    if len(segments) <= 1:
+        if body_mp4 != out_mp4 and os.path.isfile(body_mp4):
+            os.replace(body_mp4, out_mp4)
+        return out_mp4
+
+    from engine.doc_stitcher import _probe_duration, _probe_has_audio, build_concat_loudnorm_cmd, build_normalize_cmd
+
+    norm_segs: list[str] = []
+    durations: list[float] = []
+    for idx, seg in enumerate(segments):
+        norm_p = os.path.join(work_dir, f"course_norm_{idx}.mp4")
+        has_aud = _probe_has_audio(seg)
+        cmd = build_normalize_cmd(seg, norm_p, width=width, height=height, has_audio=has_aud)
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        norm_segs.append(norm_p)
+        durations.append(max(0.5, _probe_duration(norm_p)))
+
+    concat_list = os.path.join(work_dir, "course_concat.txt")
+    with open(concat_list, "w", encoding="utf-8") as cf:
+        for p in norm_segs:
+            cf.write(f"file '{os.path.abspath(p)}'\n")
+
+    final_cmd = build_concat_loudnorm_cmd(
+        norm_mp4s=norm_segs,
+        out_mp4=out_mp4,
+        concat_list_path=concat_list,
+        crossfade_sec=fade_sec,
+        durations=durations,
+    )
+    subprocess.run(final_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return out_mp4
+
+
+def composite_vp9_alpha_overlay(base_mp4: str, overlay_webm: str, out_mp4: str) -> str:
+    """Overlay a transparent VP9 WebM onto base_mp4, explicitly decoding with libvpx-vp9."""
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        base_mp4,
+        "-c:v",
+        "libvpx-vp9",
+        "-i",
+        overlay_webm,
+        "-filter_complex",
+        "[0:v][1:v]overlay=0:0:shortest=1[vout]",
+        "-map",
+        "[vout]",
+        "-map",
+        "0:a?",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "fast",
+        "-crf",
+        "22",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "copy",
+        "-movflags",
+        "+faststart",
+        out_mp4,
+    ]
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return out_mp4
+
+
+def _render_ugc_fullscreen_mp4(
+    avatar_mp4: str,
+    duration: float,
+    width: int,
+    height: int,
+    out_mp4: str,
+) -> str:
+    """Scale/center-crop fal.ai avatar MP4 to target canvas, mute raw audio, pad/trim to duration."""
+    dur = max(1.5, float(duration))
+    vf = (
+        f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+        f"crop={width}:{height},fps=30,"
+        f"tpad=stop_mode=clone:stop_duration={dur:.3f},"
+        f"trim=duration={dur:.3f},setpts=PTS-STARTPTS,format=yuv420p"
+    )
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-i", avatar_mp4,
+            "-vf", vf,
+            "-c:v", "libx264", "-preset", "fast", "-crf", "22",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an",
+            out_mp4,
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return out_mp4
+
+
+def _prepare_proof_visual_mp4(
+    shot: dict[str, Any],
+    theme: dict[str, Any],
+    duration: float,
+    proof_w: int,
+    proof_h: int,
+    out_mp4: str,
+    work_dir: str,
+    product_media_path: str | None = None,
+    skia_img_path: str | None = None,
+) -> str:
+    """Prepare proof-half visual from product_media_url (MP4/image) or 2D/2.5D fallback."""
+    dur = max(1.5, float(duration))
+    if product_media_path and os.path.isfile(product_media_path):
+        ext = os.path.splitext(product_media_path)[1].lower()
+        if ext == ".mp4":
+            vf = (
+                f"scale={proof_w}:{proof_h}:force_original_aspect_ratio=increase,"
+                f"crop={proof_w}:{proof_h},fps=30,"
+                f"tpad=stop_mode=clone:stop_duration={dur:.3f},"
+                f"trim=duration={dur:.3f},setpts=PTS-STARTPTS,format=yuv420p"
+            )
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-i", product_media_path, "-vf", vf,
+                    "-c:v", "libx264", "-preset", "fast", "-crf", "22",
+                    "-pix_fmt", "yuv420p", "-an", out_mp4,
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return out_mp4
+        total_frames = max(45, int(round(dur * 30)))
+        vf = (
+            f"scale={proof_w * 2}:{proof_h * 2}:force_original_aspect_ratio=increase,"
+            f"crop={proof_w * 2}:{proof_h * 2},"
+            f"zoompan=z='min(zoom+0.0008,1.08)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+            f"d={total_frames}:s={proof_w}x{proof_h}:fps=30,format=yuv420p"
+        )
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-loop", "1", "-i", product_media_path, "-t", f"{dur:.3f}",
+                "-vf", vf, "-c:v", "libx264", "-preset", "fast", "-crf", "22",
+                "-pix_fmt", "yuv420p", "-an", out_mp4,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return out_mp4
+
+    return _render_fallback_2d_scene_mp4(
+        shot=shot,
+        theme=theme,
+        duration=dur,
+        width=proof_w,
+        height=proof_h,
+        out_mp4=out_mp4,
+        work_dir=work_dir,
+        skia_img_path=skia_img_path,
+    )
+
+
+def _render_ugc_split_screen_mp4(
+    avatar_mp4: str,
+    proof_mp4: str,
+    duration: float,
+    width: int,
+    height: int,
+    accent_hex: str,
+    split_ratio: float,
+    out_mp4: str,
+) -> str:
+    """Composite avatar + 4px accent divider + proof visual in 9:16 vstack or 16:9 hstack."""
+    dur = max(1.5, float(duration))
+    div_px = 4
+    color_hex = "0x" + (accent_hex or "#F59E0B").lstrip("#")
+    is_portrait = height > width
+
+    if is_portrait:
+        ratio = max(0.35, min(0.55, float(split_ratio or 0.45)))
+        top_h = int(round((height - div_px) * ratio))
+        top_h -= top_h % 2
+        bot_h = height - div_px - top_h
+        bot_h -= bot_h % 2
+        div_h = height - top_h - bot_h
+        fc = (
+            f"[0:v]scale={width}:{top_h}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{top_h},fps=30,tpad=stop_mode=clone:stop_duration={dur:.3f},trim=duration={dur:.3f},setpts=PTS-STARTPTS[top];"
+            f"[1:v]scale={width}:{bot_h}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{bot_h},fps=30,tpad=stop_mode=clone:stop_duration={dur:.3f},trim=duration={dur:.3f},setpts=PTS-STARTPTS[bot];"
+            f"color=c={color_hex}:s={width}x{div_h}:d={dur:.3f}[div];"
+            f"[top][div][bot]vstack=inputs=3,format=yuv420p[vout]"
+        )
+    else:
+        ratio = max(0.35, min(0.50, float(split_ratio or 0.42)))
+        left_w = int(round((width - div_px) * ratio))
+        left_w -= left_w % 2
+        right_w = width - div_px - left_w
+        right_w -= right_w % 2
+        div_w = width - left_w - right_w
+        fc = (
+            f"[0:v]scale={left_w}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={left_w}:{height},fps=30,tpad=stop_mode=clone:stop_duration={dur:.3f},trim=duration={dur:.3f},setpts=PTS-STARTPTS[lft];"
+            f"[1:v]scale={right_w}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={right_w}:{height},fps=30,tpad=stop_mode=clone:stop_duration={dur:.3f},trim=duration={dur:.3f},setpts=PTS-STARTPTS[rgt];"
+            f"color=c={color_hex}:s={div_w}x{height}:d={dur:.3f}[div];"
+            f"[lft][div][rgt]hstack=inputs=3,format=yuv420p[vout]"
+        )
+
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-i", avatar_mp4, "-i", proof_mp4,
+            "-filter_complex", fc, "-map", "[vout]",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "22",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an",
+            out_mp4,
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return out_mp4
+
+
+def render_ugc_clone_video(
+    timeline_items: list[dict[str, Any]],
+    audio_files: list[str],
+    theme_name: str,
+    theme: dict[str, Any],
+    canvas_w: int,
+    canvas_h: int,
+    work_dir: str,
+    master_audio_path: str,
+    output_mp4: str,
+    ugc_config: dict[str, Any],
+    fal_api_key: str,
+    job_id: str = "default",
+    bgm_enabled: bool = True,
+    brand_kit: dict[str, Any] | None = None,
+    pacing_preset: str = "standard",
+) -> dict[str, Any]:
+    """Orchestrate ugc_clone mode (LatentSync / Kling Avatar v2 + split-screen + fallback)."""
+    os.makedirs(work_dir, exist_ok=True)
+    chapters = []
+    for item in timeline_items:
+        scene_raw = item.get("scene")
+        scene_dict = scene_raw if isinstance(scene_raw, dict) else (item.get("scene_data") or {})
+        scene_title = scene_raw if isinstance(scene_raw, str) else scene_dict.get("title", "")
+        chapters.append(
+            {
+                **scene_dict,
+                "narration": item.get("narration", ""),
+                "title": item.get("title") or scene_title or "",
+                "highlight_stat": item.get("highlight_stat") or "",
+                "duration": float(item.get("duration") or 4.0),
+            }
+        )
+
+    planned_shots = plan_ugc_clone_shots(chapters, theme_name, ugc_config=ugc_config, job_id=job_id)
+    caption_style = "center_pop" if pacing_preset == "zack_explainer" else "lower_third"
+    accent_hex = (brand_kit or {}).get("accent_hex") or "#F59E0B"
+    split_ratio = float(ugc_config.get("split_ratio") or (0.45 if canvas_h > canvas_w else 0.42))
+
+    scene_roles = {
+        str(
+            it.get("speaker_role")
+            or (it.get("scene_data") or {}).get("speaker")
+            or ""
+        ).strip().lower()
+        for it in timeline_items
+    }
+    has_multi_speaker = len(scene_roles & {"host", "expert"}) >= 2
+
+    scene_mp4s: list[str] = []
+    durations: list[float] = []
+    staged_objects: list[str] = []
+    avatar_scenes = 0
+    fallback_scenes = 0
+    total_duration = 0.0
+
+    try:
+        for idx, item in enumerate(timeline_items):
+            shot = planned_shots[idx] if idx < len(planned_shots) else planned_shots[-1]
+            dur = max(1.5, float(item.get("duration") or 4.0))
+            shot["duration"] = dur
+            shot["start_sec"] = round(total_duration, 3)
+            shot["end_sec"] = round(total_duration + dur, 3)
+            total_duration += dur
+            durations.append(dur)
+
+            audio_path = audio_files[idx] if idx < len(audio_files) else ""
+            narration_txt = str(
+            item.get("narration_script") or item.get("narration") or item.get("text") or ""
+        )
+            mouth_cues = extract_mouth_cues(audio_path, fps=15) if audio_path and os.path.exists(audio_path) else [0]
+            captions = [{"start": 0.0, "end": round(dur, 2), "text": narration_txt}]
+            extra_terms = [brand_kit.get("brand_name", "")] if isinstance(brand_kit, dict) and brand_kit.get("brand_name") else []
+            caption_phrases = align_scene_words(
+                audio_path=audio_path,
+                script_text=narration_txt,
+                keyterms=extract_keyterms(narration_txt, extra_terms=extra_terms),
+                duration_hint=dur,
+                caption_style=caption_style,
+            )
+            offset_ms = int(round(scene_start_sec * 1000.0))
+            global_caption_phrases: list[dict[str, Any]] = []
+            for ph in caption_phrases:
+                ph_st_ms = offset_ms + int(round(float(ph.get("start") or 0.0) * 1000.0))
+                ph_en_ms = offset_ms + int(round(float(ph.get("end") or 0.0) * 1000.0))
+                g_words: list[dict[str, Any]] = []
+                for w in (ph.get("words") or []):
+                    st_w = int(w["start_ms"]) if w.get("start_ms") is not None else int(round(float(w.get("start") or 0.0) * 1000.0))
+                    en_w = int(w["end_ms"]) if w.get("end_ms") is not None else int(round(float(w.get("end") or 0.0) * 1000.0))
+                    w_obj = {
+                        "word": str(w.get("word") or w.get("text") or "").strip(),
+                        "text": str(w.get("text") or w.get("word") or "").strip(),
+                        "start_ms": offset_ms + st_w,
+                        "end_ms": offset_ms + max(st_w + 40, en_w),
+                    }
+                    g_words.append(w_obj)
+                    global_srt_words.append(w_obj)
+                global_caption_phrases.append(
+                    {
+                        **ph,
+                        "start_ms": ph_st_ms,
+                        "end_ms": max(ph_st_ms + 80, ph_en_ms),
+                        "words": g_words,
+                    }
+                )
+
+            layout = shot.get("ugc_layout", "proof_only")
+            avatar_mp4: str | None = None
+            if layout in ("fullscreen", "split_screen") and fal_api_key:
+                avatar = resolve_avatar_for_scene(shot, ugc_config)
+                if avatar.get("media_url") and audio_path and os.path.isfile(audio_path):
+                    pub_audio_url, obj_path = stage_audio_to_supabase(audio_path, job_id=job_id, scene_index=idx)
+                    if obj_path:
+                        staged_objects.append(obj_path)
+                    if pub_audio_url:
+                        raw_av_mp4 = os.path.join(work_dir, f"ugc_avatar_{idx:02d}.mp4")
+                        avatar_mp4 = generate_ugc_avatar_clip(
+                            avatar=avatar,
+                            wav_path=audio_path,
+                            audio_url=pub_audio_url,
+                            out_mp4=raw_av_mp4,
+                            work_dir=work_dir,
+                            fal_api_key=fal_api_key,
+                        )
+
+            scene_mp4 = os.path.join(work_dir, f"scene_{idx:02d}_ugc.mp4")
+            if avatar_mp4 and layout == "fullscreen":
+                avatar_scenes += 1
+                _render_ugc_fullscreen_mp4(avatar_mp4, dur, canvas_w, canvas_h, scene_mp4)
+                scene_mp4s.append(scene_mp4)
+            elif avatar_mp4 and layout == "split_screen":
+                avatar_scenes += 1
+                prod_local = (
+                    download_product_media(shot.get("product_media_url", ""), work_dir, idx)
+                    if shot.get("product_media_url")
+                    else None
+                )
+                proof_mp4 = os.path.join(work_dir, f"ugc_proof_{idx:02d}.mp4")
+                proof_w = canvas_w if canvas_h > canvas_w else int(canvas_w * 0.58)
+                proof_h = int(canvas_h * 0.55) if canvas_h > canvas_w else canvas_h
+                _prepare_proof_visual_mp4(
+                    shot=shot,
+                    theme=theme,
+                    duration=dur,
+                    proof_w=proof_w - (proof_w % 2),
+                    proof_h=proof_h - (proof_h % 2),
+                    out_mp4=proof_mp4,
+                    work_dir=work_dir,
+                    product_media_path=prod_local,
+                    skia_img_path=item.get("skia_img"),
+                )
+                _render_ugc_split_screen_mp4(
+                    avatar_mp4=avatar_mp4,
+                    proof_mp4=proof_mp4,
+                    duration=dur,
+                    width=canvas_w,
+                    height=canvas_h,
+                    accent_hex=accent_hex,
+                    split_ratio=split_ratio,
+                    out_mp4=scene_mp4,
+                )
+                scene_mp4s.append(scene_mp4)
+            else:
+                # Proof-only or graceful fallback when FAL_API_KEY/avatar is unavailable
+                fallback_scenes += 1
+                hf_out, _vars_path = render_hyperframes_scene(
+                    shot=shot,
+                    theme=theme,
+                    duration=dur,
+                    width=canvas_w,
+                    height=canvas_h,
+                    out_mp4=scene_mp4,
+                    work_dir=work_dir,
+                    mouth_cues=mouth_cues,
+                    lip_sync_fps=15,
+                    captions=captions,
+                    caption_phrases=caption_phrases,
+                    caption_style=caption_style,
+                    brand_kit=brand_kit,
+                )
+                if hf_out:
+                    scene_mp4s.append(hf_out)
+                else:
+                    prod_local = (
+                        download_product_media(shot.get("product_media_url", ""), work_dir, idx)
+                        if shot.get("product_media_url")
+                        else None
+                    )
+                    _prepare_proof_visual_mp4(
+                        shot=shot,
+                        theme=theme,
+                        duration=dur,
+                        proof_w=canvas_w,
+                        proof_h=canvas_h,
+                        out_mp4=scene_mp4,
+                        work_dir=work_dir,
+                        product_media_path=prod_local,
+                        skia_img_path=item.get("skia_img"),
+                    )
+                    scene_mp4s.append(scene_mp4)
+    finally:
+        cleanup_staged_audio(staged_objects)
+
+    mixed_audio_path = os.path.join(work_dir, "master_ugc_mixed.wav")
+    final_audio = mix_2d_audio_with_micro_sfx(
+        narration_wav=master_audio_path,
+        planned_shots=planned_shots,
+        theme_name=theme_name,
+        total_duration=total_duration,
+        work_dir=work_dir,
+        out_wav=mixed_audio_path,
+        bgm_enabled=bgm_enabled,
+        pacing_preset=pacing_preset,
+    )
+
+    fade_sec = 0.15 if pacing_preset == "zack_explainer" else 0.35
+    stitch_scenes_with_xfade(
+        scene_mp4s=scene_mp4s,
+        durations=durations,
+        master_audio_wav=final_audio,
+        out_mp4=output_mp4,
+        fade_sec=fade_sec,
+    )
+
+    return {
+        "output_mp4": output_mp4,
+        "shots": len(planned_shots),
+        "avatar_scenes": avatar_scenes,
+        "fallback_scenes": fallback_scenes,
+        "total_duration": round(total_duration, 2),
+    }
+
+
+def splice_course_slates_onto_video(
+    body_mp4: str,
+    intro_mp4: str | None,
+    outro_mp4: str | None,
+    width: int,
+    height: int,
+    out_mp4: str,
+    work_dir: str,
+    fade_sec: float = 0.25,
+) -> str:
+    """Normalize and splice intro_slate.mp4 + body_mp4 + outro_bridge.mp4 with 0.25s xfade & loudnorm."""
+    segments = [p for p in (intro_mp4, body_mp4, outro_mp4) if p and os.path.isfile(p)]
+    if len(segments) <= 1:
+        if body_mp4 != out_mp4 and os.path.isfile(body_mp4):
+            os.replace(body_mp4, out_mp4)
+        return out_mp4
+
+    from engine.doc_stitcher import _probe_duration, _probe_has_audio, build_concat_loudnorm_cmd, build_normalize_cmd
+
+    norm_segs: list[str] = []
+    durations: list[float] = []
+    for idx, seg in enumerate(segments):
+        norm_p = os.path.join(work_dir, f"course_norm_{idx}.mp4")
+        has_aud = _probe_has_audio(seg)
+        cmd = build_normalize_cmd(seg, norm_p, width=width, height=height, has_audio=has_aud)
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        norm_segs.append(norm_p)
+        durations.append(max(0.5, _probe_duration(norm_p)))
+
+    concat_list = os.path.join(work_dir, "course_concat.txt")
+    with open(concat_list, "w", encoding="utf-8") as cf:
+        for p in norm_segs:
+            cf.write(f"file '{os.path.abspath(p)}'\n")
+
+    final_cmd = build_concat_loudnorm_cmd(
+        norm_mp4s=norm_segs,
+        out_mp4=out_mp4,
+        concat_list_path=concat_list,
+        crossfade_sec=fade_sec,
+        durations=durations,
+    )
+    subprocess.run(final_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return out_mp4
+
+
+def _probe_audio_duration(audio_path: str) -> float:
+    """Measure exact audio duration in seconds via ffprobe."""
+    if not audio_path or not os.path.isfile(audio_path):
+        return 0.0
+    try:
+        out = subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                audio_path,
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        return max(0.0, float(out))
+    except Exception:
+        return 0.0
+
+
+def render_2d_animation_video(
+    timeline_items: list[dict[str, Any]],
+    audio_files: list[str],
+    theme_name: str,
+    theme: dict[str, Any],
+    canvas_w: int,
+    canvas_h: int,
+    work_dir: str,
+    master_audio_path: str,
+    output_mp4: str,
+    bgm_enabled: bool = True,
+    brand_kit: dict[str, Any] | None = None,
+    render_style: str = "2d_animation",
+    pacing_preset: str = "standard",
+    visual_preset: str = "auto",
+    job_id: str = "",
+    characters_cfg: dict[str, Any] | None = None,
+    seamless_loop: bool = False,
+    platform_target: str = "universal",
+    outro_narration: str = "",
+    language: str = "mr-IN",
+) -> dict[str, Any]:
+    """Orchestrate full 2D Explainer Animation render from timeline items to final MP4."""
+    os.makedirs(work_dir, exist_ok=True)
+    chapters = []
+    for item in timeline_items:
+        scene_raw = item.get("scene")
+        scene_dict = scene_raw if isinstance(scene_raw, dict) else (item.get("scene_data") or {})
+        scene_title = (
+            item.get("scene_title")
+            or item.get("title")
+            or (scene_raw if isinstance(scene_raw, str) else scene_dict.get("scene_title") or scene_dict.get("title") or "")
+        )
+        narration_val = (
+            item.get("narration_script")
+            or item.get("narration")
+            or item.get("text")
+            or scene_dict.get("narration_script")
+            or scene_dict.get("marathi_narration")
+            or scene_dict.get("narration")
+            or scene_dict.get("text")
+            or ""
+        )
+        stat_val = item.get("highlight_stat") or item.get("stat") or scene_dict.get("highlight_stat") or scene_dict.get("stat") or ""
+        bullets_val = item.get("bullets") or item.get("points") or scene_dict.get("bullets") or scene_dict.get("points") or scene_dict.get("steps") or []
+        chapters.append(
+            {
+                "narration": narration_val,
+                "title": scene_title,
+                "scene_title": scene_title,
+                "subtitle": scene_dict.get("subtitle", ""),
+                "highlight_stat": stat_val,
+                "bullets": bullets_val,
+                "steps": scene_dict.get("steps") or bullets_val,
+                "cta_text": scene_dict.get("cta_text") or "",
+                "shot_type": scene_dict.get("shot_type") or "",
+                "website_url": str(
+                    item.get("website_url")
+                    or item.get("snapshot_url")
+                    or scene_dict.get("website_url")
+                    or scene_dict.get("snapshot_url")
+                    or ""
+                ).strip(),
+            }
+        )
+    planned_shots = (
+        plan_25d_cutaway_shots(chapters, theme_name)
+        if render_style == "25d_cutaway"
+        else plan_2d_shots(chapters, theme_name)
+    )
+    caption_style = "center_pop" if pacing_preset == "zack_explainer" else "lower_third"
+    fade_sec = 0.15 if pacing_preset == "zack_explainer" else 0.35
+    active_visual_preset = resolve_visual_preset(visual_preset, job_id=job_id)
+    active_platform = resolve_platform_target(platform_target)
+    print(
+        f"[2D-Preset] visual_preset={active_visual_preset} platform_target={active_platform} "
+        f"(requested={visual_preset!r}, job_id={job_id!r})",
+        flush=True,
+    )
+
+    # Synthesize spoken Outro audio if Branded Outro Card is active so Outro never plays in silence
+    bk = brand_kit if isinstance(brand_kit, dict) else {}
+    has_branded_outro = render_style == "2d_animation" and bool(
+        bk.get("brand_name") or bk.get("logo_path") or bk.get("handle") or bk.get("social_handle") or bk.get("outro_tagline")
+    )
+    outro_dur = 0.0
+    master_audio_for_mix = master_audio_path
+    probed_audio_dur = _probe_audio_duration(master_audio_path)
+    raw_durs = [max(1.5, float(item.get("duration") or 4.0)) for item in timeline_items]
+    base_audio_dur = probed_audio_dur if probed_audio_dur > 0.5 else sum(raw_durs)
+
+    if has_branded_outro:
+        lang_short = (language or "mr-IN").split("-")[0].strip().lower()
+        default_outro_line = (
+            "Follow and subscribe for more insights!"
+            if lang_short == "en"
+            else "अशाच माहितीपूर्ण व्हिडिओंसाठी चॅनलला फॉलो आणि सबस्क्राईब करा!"
+        )
+        outro_text = (outro_narration or "").strip() or default_outro_line
+        outro_wav = os.path.join(work_dir, "audio_outro.wav")
+        synthesize_marathi_tts(
+            text=outro_text,
+            output_path=outro_wav,
+            lang_code=language or "mr-IN",
+            label="outro",
+            pronunciation_overrides=bk.get("pronunciation_overrides") if isinstance(bk.get("pronunciation_overrides"), dict) else None,
+        )
+        outro_audio_dur = _probe_audio_duration(outro_wav)
+        outro_dur = max(1.8, outro_audio_dur + 0.15)
+        if os.path.isfile(master_audio_path) and os.path.isfile(outro_wav):
+            merged_wav = os.path.join(work_dir, "master_with_outro.wav")
+            lst_p = os.path.join(work_dir, "master_with_outro.txt")
+            with open(lst_p, "w", encoding="utf-8") as lf:
+                lf.write(f"file '{os.path.abspath(master_audio_path)}'\n")
+                lf.write(f"file '{os.path.abspath(outro_wav)}'\n")
+            subprocess.run(
+                [
+                    "ffmpeg", "-f", "concat", "-safe", "0", "-i", lst_p,
+                    "-ar", "22050", "-ac", "1", "-c:a", "pcm_s16le", "-y", merged_wav,
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            master_audio_for_mix = merged_wav
+
+    # Lock total video duration tightly to exact concatenated audio duration (no silent tail bloat)
+    full_audio_dur = _probe_audio_duration(master_audio_for_mix)
+    target_video_dur = full_audio_dur if full_audio_dur > 0.5 else (base_audio_dur + outro_dur)
+    content_target_dur = max(1.5, target_video_dur - max(0.0, outro_dur - fade_sec)) if has_branded_outro else target_video_dur
+    xfade_overlap = max(0, len(timeline_items) - 1) * fade_sec
+    required_content_sum = content_target_dur + xfade_overlap
+    scale_factor = required_content_sum / max(0.1, sum(raw_durs))
+    durations = [round(max(1.5, d * scale_factor), 3) for d in raw_durs]
+    print(
+        f"[2D-Timing] chapters_audio={base_audio_dur:.2f}s full_audio={full_audio_dur:.2f}s "
+        f"outro={outro_dur:.2f}s target_video={target_video_dur:.2f}s scaled_sum={sum(durations):.2f}s",
+        flush=True,
+    )
+
+    scene_roles = {
+        str(
+            it.get("speaker_role")
+            or (it.get("scene_data") or {}).get("speaker")
+            or ""
+        ).strip().lower()
+        for it in timeline_items
+    }
+    has_multi_speaker = len(scene_roles & {"host", "expert"}) >= 2
+
+    scene_mp4s: list[str] = []
+    global_srt_words: list[dict[str, Any]] = []
+    hf_count = 0
+    pw_count = 0
+    fb_count = 0
+    total_duration = 0.0
+
+    pw_session = None
+    try:
+        pw_session = Playwright2DSession(canvas_w, canvas_h).__enter__()
+    except Exception as exc:
+        print(f"[2D-Playwright] Unavailable ({exc}); will use Pillow fallback if HyperFrames is absent.", flush=True)
+        pw_session = None
+
+    try:
+        for idx, item in enumerate(timeline_items):
+            shot = planned_shots[idx] if idx < len(planned_shots) else planned_shots[-1]
+            dur = durations[idx]
+            shot["duration"] = dur
+            shot["start_sec"] = round(total_duration, 3)
+            scene_start_sec = total_duration
+            total_duration += dur
+
+            audio_path = audio_files[idx] if idx < len(audio_files) else ""
+            mouth_cues = extract_mouth_cues(audio_path, fps=15) if audio_path and os.path.exists(audio_path) else [0]
+            narration_txt = str(
+                item.get("narration_script") or item.get("narration") or item.get("text") or ""
+            )
+            captions = [{"start": 0.0, "end": round(dur, 2), "text": narration_txt}]
+            extra_terms = [brand_kit.get("brand_name", "")] if isinstance(brand_kit, dict) and brand_kit.get("brand_name") else []
+            caption_phrases = align_scene_words(
+                audio_path=audio_path,
+                script_text=narration_txt,
+                keyterms=extract_keyterms(narration_txt, extra_terms=extra_terms),
+                duration_hint=dur,
+                caption_style=caption_style,
+            )
+            offset_ms = int(round(scene_start_sec * 1000.0))
+            global_caption_phrases: list[dict[str, Any]] = []
+            for ph in caption_phrases:
+                ph_st_ms = offset_ms + int(round(float(ph.get("start") or 0.0) * 1000.0))
+                ph_en_ms = offset_ms + int(round(float(ph.get("end") or 0.0) * 1000.0))
+                g_words: list[dict[str, Any]] = []
+                for w in (ph.get("words") or []):
+                    st_w = int(w["start_ms"]) if w.get("start_ms") is not None else int(round(float(w.get("start") or 0.0) * 1000.0))
+                    en_w = int(w["end_ms"]) if w.get("end_ms") is not None else int(round(float(w.get("end") or 0.0) * 1000.0))
+                    w_obj = {
+                        "word": str(w.get("word") or w.get("text") or "").strip(),
+                        "text": str(w.get("text") or w.get("word") or "").strip(),
+                        "start_ms": offset_ms + st_w,
+                        "end_ms": offset_ms + max(st_w + 40, en_w),
+                    }
+                    g_words.append(w_obj)
+                    global_srt_words.append(w_obj)
+                global_caption_phrases.append(
+                    {
+                        **ph,
+                        "start_ms": ph_st_ms,
+                        "end_ms": max(ph_st_ms + 80, ph_en_ms),
+                        "words": g_words,
+                    }
+                )
+
+            scene_mp4 = os.path.join(work_dir, f"scene_{idx:02d}_2d.mp4")
+            hf_out, _vars_path = render_hyperframes_scene(
+                shot=shot,
+                theme=theme,
+                duration=dur,
+                width=canvas_w,
+                height=canvas_h,
+                out_mp4=scene_mp4,
+                work_dir=work_dir,
+                mouth_cues=mouth_cues,
+                lip_sync_fps=15,
+                captions=captions,
+                caption_phrases=caption_phrases,
+                caption_style=caption_style,
+                brand_kit=brand_kit,
+                chrome_swiftshader=(shot.get("shot_type") == "3d_cutaway_stage"),
+            )
+            if hf_out:
+                hf_count += 1
+                scene_mp4s.append(hf_out)
+                continue
+
+            pw_rendered = False
+            if pw_session is not None and render_style == "2d_animation":
+                try:
+                    sc_data = item.get("scene_data") if isinstance(item.get("scene_data"), dict) else {}
+                    for extra_k in (
+                        "visual_icon_type",
+                        "scene_layout",
+                        "comparison",
+                        "chart_value",
+                        "chart_bars",
+                        "timeline_steps",
+                    ):
+                        if item.get(extra_k) is not None:
+                            shot[extra_k] = item[extra_k]
+                        elif sc_data.get(extra_k) is not None:
+                            shot[extra_k] = sc_data[extra_k]
+
+                    site_url = str(
+                        item.get("website_url")
+                        or item.get("snapshot_url")
+                        or (item.get("scene_data") or {}).get("website_url")
+                        or (item.get("scene_data") or {}).get("snapshot_url")
+                        or shot.get("website_url")
+                        or ""
+                    ).strip()
+                    site_snap = None
+                    if site_url:
+                        site_snap = capture_website_snapshot(
+                            site_url,
+                            os.path.join(work_dir, f"site_snap_{idx:02d}.png"),
+                            aspect_ratio="9:16" if canvas_h > canvas_w else "16:9",
+                        )
+                    sp_role = str(item.get("speaker_role") or sc_data.get("speaker") or "").strip().lower()
+                    char_id = str(item.get("character_id") or sc_data.get("character_id") or "").strip()
+                    chars_on = isinstance(characters_cfg, dict) and bool(characters_cfg) and bool(characters_cfg.get("enabled", True))
+                    char_dna = resolve_character_dna(characters_cfg, speaker_role=sp_role or "host", character_id=char_id) if chars_on else None
+                    char_pose = str(item.get("character_pose") or sc_data.get("character_pose") or "explaining").strip()
+                    char_framing = str(item.get("character_framing") or sc_data.get("character_framing") or "").strip()
+
+                    html_doc = build_scene_html(
+                        shot=shot,
+                        theme=theme,
+                        width=canvas_w,
+                        height=canvas_h,
+                        duration=dur,
+                        scene_start=scene_start_sec,
+                        total_video_duration=max(target_video_dur, total_duration),
+                        scene_index=idx,
+                        total_scenes=len(timeline_items),
+                        caption_phrases=global_caption_phrases,
+                        brand_kit=brand_kit,
+                        website_snapshot=site_snap,
+                        speaker_role=sp_role,
+                        show_speaker_badge=has_multi_speaker,
+                        visual_preset=active_visual_preset,
+                        characters_enabled=chars_on,
+                        character_dna=char_dna,
+                        character_pose=char_pose,
+                        character_framing=char_framing,
+                        seamless_loop=seamless_loop,
+                        platform_target=active_platform,
+                        custom_image_path=item.get("skia_img"),
+                    )
+                    pw_session.render_scene_mp4(html_doc, duration=dur, out_mp4=scene_mp4, fps=30)
+                    pw_count += 1
+                    pw_rendered = True
+                    scene_mp4s.append(scene_mp4)
+                    print(f"[2D-Playwright] Rendered scene {idx + 1}/{len(timeline_items)} ({dur:.2f}s @ 30fps)", flush=True)
+                except Exception as exc:
+                    print(f"[2D-Playwright] Scene {idx} render failed ({exc}); falling back to Pillow.", flush=True)
+
+            if not pw_rendered:
+                fb_count += 1
+                fb_out = _render_fallback_2d_scene_mp4(
+                    shot=shot,
+                    theme=theme,
+                    duration=dur,
+                    width=canvas_w,
+                    height=canvas_h,
+                    out_mp4=scene_mp4,
+                    work_dir=work_dir,
+                    skia_img_path=item.get("skia_img"),
+                    caption_phrases=caption_phrases,
+                    brand_kit=brand_kit,
+                )
+                scene_mp4s.append(fb_out)
+
+        if has_branded_outro and pw_session is not None and scene_mp4s:
+            try:
+                outro_mp4 = os.path.join(work_dir, "scene_outro_2d.mp4")
+                outro_html = build_outro_html(
+                    theme=theme,
+                    width=canvas_w,
+                    height=canvas_h,
+                    duration=outro_dur,
+                    brand_kit=brand_kit,
+                )
+                pw_session.render_scene_mp4(outro_html, duration=outro_dur, out_mp4=outro_mp4, fps=30)
+                scene_mp4s.append(outro_mp4)
+                durations.append(outro_dur)
+                pw_count += 1
+                print(f"[2D-Playwright] Rendered 2.2s Branded Outro Card", flush=True)
+            except Exception as exc:
+                print(f"[2D-Playwright] Branded Outro Card skipped ({exc})", flush=True)
+    finally:
+        if pw_session is not None:
+            try:
+                pw_session.__exit__(None, None, None)
+            except Exception:
+                pass
+
+    mixed_audio_path = os.path.join(work_dir, "master_2d_mixed.wav")
+    final_audio = mix_2d_audio_with_micro_sfx(
+        narration_wav=master_audio_for_mix,
+        planned_shots=planned_shots,
+        theme_name=theme_name,
+        total_duration=target_video_dur,
+        work_dir=work_dir,
+        out_wav=mixed_audio_path,
+        bgm_enabled=bgm_enabled,
+        pacing_preset=pacing_preset,
+    )
+
+    # Guarantee final_audio reaches target_video_dur so -shortest never clips speech
+    if _probe_audio_duration(final_audio) < target_video_dur - 0.05:
+        padded_audio = os.path.join(work_dir, "master_2d_padded.wav")
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", final_audio,
+                "-af", f"apad=whole_dur={target_video_dur:.3f}",
+                "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", padded_audio,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        final_audio = padded_audio
+
+    if seamless_loop and target_video_dur > 0.6:
+        loop_audio = os.path.join(work_dir, "master_2d_loop.wav")
+        fade_st = max(0.2, target_video_dur - 0.35)
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", final_audio,
+                "-af", f"afade=t=out:st={fade_st:.3f}:d=0.35",
+                "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", loop_audio,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        final_audio = loop_audio
+
+    ebu_master_wav = os.path.join(work_dir, "master_2d_ebu_r128.wav")
+    final_audio = master_audio_ebu_r128(final_audio, ebu_master_wav)
+
+    stitch_scenes_with_xfade(
+        scene_mp4s=scene_mp4s,
+        durations=durations,
+        master_audio_wav=final_audio,
+        out_mp4=output_mp4,
+        fade_sec=fade_sec,
+    )
+
+    out_dir = os.path.dirname(os.path.abspath(output_mp4))
+    srt_name = f"{job_id or 'final'}.srt"
+    srt_path = os.path.join(out_dir, srt_name)
+    srt_content = export_words_to_srt(global_srt_words, srt_path, max_words_per_cue=7) if global_srt_words else ""
+
+    return {
+        "output_mp4": output_mp4,
+        "shots": len(planned_shots),
+        "hyperframes_scenes": hf_count,
+        "playwright_scenes": pw_count,
+        "fallback_scenes": fb_count,
+        "total_duration": round(target_video_dur, 2),
+        "srt_path": srt_path if srt_content else "",
+        "srt_content": srt_content,
+    }
