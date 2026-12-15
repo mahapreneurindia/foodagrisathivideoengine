@@ -397,6 +397,9 @@ def run_clipper_job(payload: dict[str, Any], work_dir: str = "/tmp/video-job") -
 
     pdata = payload.get("client_payload") if isinstance(payload.get("client_payload"), dict) else payload
     job_id = str(pdata.get("job_id") or pdata.get("jobId") or payload.get("job_id") or "clipjob").strip()
+    job_token = str(os.environ.get("JOB_TOKEN") or pdata.get("job_token") or payload.get("job_token") or "").strip()
+    if job_token and not os.environ.get("JOB_TOKEN"):
+        os.environ["JOB_TOKEN"] = job_token
     tenant_id = str(pdata.get("tenant_id") or pdata.get("tenantId") or payload.get("tenant_id") or "default").strip()
     source_url = str(pdata.get("source_url") or payload.get("source_url") or "").strip()
     max_clips = int(pdata.get("max_clips") or 3)
@@ -428,14 +431,15 @@ def run_clipper_job(payload: dict[str, Any], work_dir: str = "/tmp/video-job") -
     run_tok = (os.environ.get("GITHUB_RUN_ID") or uuid.uuid4().hex[:8]).strip()
     safe_t = re.sub(r"[^a-zA-Z0-9_-]", "_", tenant_id or "default")
 
+    can_upload = bool((os.environ.get("NEXTJS_APP_URL") or "").strip()) or bool(sb_url and sb_key)
     uploaded_clips: list[dict[str, Any]] = []
     for idx, hs in enumerate(hotspots):
         out_mp4 = os.path.join(work_dir, f"clip_{idx}.mp4")
         rendered = render_branded_vertical_clip(source_mp4, hs, brand_kit, out_mp4, work_dir, idx)
         mp4_key = f"videos/{safe_t}/{job_id}/clip_{idx}_{run_tok}_9x16_clipper.mp4"
         srt_key = f"videos/{safe_t}/{job_id}/clip_{idx}_{run_tok}_9x16_clipper.srt"
-        video_url = upload_single_file(out_mp4, job_id, sb_url, sb_key, bucket=bucket, object_key=mp4_key) if (sb_url and sb_key) else ""
-        srt_url = upload_single_file(rendered["srt_path"], job_id, sb_url, sb_key, bucket=bucket, content_type="text/plain; charset=utf-8", object_key=srt_key) if (sb_url and sb_key and rendered["srt_content"]) else ""
+        video_url = upload_single_file(out_mp4, job_id, sb_url, sb_key, bucket=bucket, object_key=mp4_key, tenant_id=tenant_id) if can_upload else ""
+        srt_url = upload_single_file(rendered["srt_path"], job_id, sb_url, sb_key, bucket=bucket, content_type="text/plain; charset=utf-8", object_key=srt_key, tenant_id=tenant_id) if (can_upload and rendered["srt_content"]) else ""
         uploaded_clips.append({
             "index": idx,
             "title": rendered["title"],
@@ -450,7 +454,7 @@ def run_clipper_job(payload: dict[str, Any], work_dir: str = "/tmp/video-job") -
         })
 
     result = {
-        "job_id": job_id, "jobId": job_id,
+        "job_id": job_id, "jobId": job_id, "job_token": job_token,
         "tenant_id": tenant_id, "tenantId": tenant_id,
         "mode": "clipper", "status": "completed",
         "video_url": uploaded_clips[0]["video_url"] if uploaded_clips else "",
@@ -471,6 +475,8 @@ def run_clipper_job(payload: dict[str, Any], work_dir: str = "/tmp/video-job") -
         if sec:
             hdrs["x-webhook-secret"] = sec
             hdrs["Authorization"] = f"Bearer {sec}"
+        if job_token:
+            hdrs["x-job-token"] = job_token
         requests.post(webhook_url, json=result, headers=hdrs, timeout=30)
 
     return result

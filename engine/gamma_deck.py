@@ -36,16 +36,41 @@ def _natural_sort_key(path: str) -> list:
 
 
 def resolve_gamma_api_key(payload: dict[str, Any] | None = None) -> str:
-    """Resolve GAMMA_API_KEY from payload or environment and mask in CI logs."""
-    key = ""
-    if isinstance(payload, dict):
+    """Resolve GAMMA_API_KEY: env secret -> Next.js /api/video/job-config -> legacy payload fallback."""
+    key = (os.environ.get("GAMMA_API_KEY") or "").strip()
+
+    if not key:
+        nextjs_url = (os.environ.get("NEXTJS_APP_URL") or "").strip().rstrip("/")
+        sec = (os.environ.get("VIDEO_WEBHOOK_SECRET") or os.environ.get("WEBHOOK_SECRET") or "").strip()
+        job_id = ""
+        job_token = (os.environ.get("JOB_TOKEN") or "").strip()
+        if isinstance(payload, dict):
+            data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+            job_id = str(payload.get("job_id") or payload.get("jobId") or data.get("job_id") or "").strip()
+            job_token = job_token or str(payload.get("job_token") or data.get("job_token") or "").strip()
+        if nextjs_url and (sec or job_token):
+            try:
+                hdrs = {}
+                if sec:
+                    hdrs["x-webhook-secret"] = sec
+                if job_token:
+                    hdrs["x-job-token"] = job_token
+                q = f"?jobId={job_id}" if job_id else ""
+                resp = requests.get(f"{nextjs_url}/api/video/job-config{q}", headers=hdrs, timeout=10)
+                if resp.status_code == 200:
+                    cfg = resp.json()
+                    key = str(cfg.get("gammaApiKey") or cfg.get("gamma_api_key") or "").strip()
+            except Exception:
+                pass
+
+    if not key and isinstance(payload, dict):
         data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
-        for src in (payload, data):
-            if src.get("gamma_api_key"):
+        script = payload.get("script") if isinstance(payload.get("script"), dict) else {}
+        for src in (script, data, payload):
+            if isinstance(src, dict) and src.get("gamma_api_key"):
                 key = str(src["gamma_api_key"]).strip()
                 break
-    if not key:
-        key = (os.environ.get("GAMMA_API_KEY") or "").strip()
+
     if key and os.environ.get("GITHUB_ACTIONS") == "true":
         print(f"::add-mask::{key}")
     return key
@@ -231,7 +256,21 @@ def extract_gamma_options(payload: dict[str, Any] | None) -> dict[str, Any]:
         "gamma_subject_config": subj_cfg,
         "language": lang_name,
         "language_code": lang_code,
+        "image_source": _pick("imageSource") or _pick("image_source") or "pexels",
     }
+
+
+def build_gamma_image_options(raw_source: str | None) -> dict[str, Any]:
+    """Build Gamma imageOptions from pexels | pictographic | aiGenerated (default pexels)."""
+    norm = (raw_source or "pexels").strip()
+    if norm == "aiGenerated":
+        return {
+            "source": "aiGenerated",
+            "style": "clean minimalist editorial illustration, strictly NO embedded text, NO words, NO labels, NO watermarks",
+        }
+    if norm == "pictographic":
+        return {"source": "pictographic"}
+    return {"source": "pexels"}
 
 
 def _gamma_request_with_backoff(
@@ -415,6 +454,7 @@ def generate_gamma_deck_pngs(
     gamma_subject_config: dict[str, Any] | None = None,
     language: str = "Marathi",
     language_code: str = "mr",
+    image_source: str = "pexels",
 ) -> list[str]:
     """Generate PNG slides via Gamma v1.0 (template-first or auto-theme, never both) or fallback."""
     width, height = (1080, 1920) if aspect_ratio == "9:16" else (1920, 1080)
@@ -433,12 +473,9 @@ def generate_gamma_deck_pngs(
     dims = "9x16" if aspect_ratio == "9:16" else "16x9"
     headers = {"X-API-KEY": gamma_api_key, "Content-Type": "application/json"}
     clean_tpl = extract_gamma_template_id(gamma_template_id)
-    image_options = {
-        "source": "aiGenerated",
-        "style": (
-            "clean minimalist 2D flat vector editorial illustration, modern corporate palette, "
-            "strictly NO text, NO letters, NO words, NO numbers, NO signboards inside the image"
-        ),
+    image_options = build_gamma_image_options(image_source)
+    template_image_options = {
+        "style": "clean minimalist editorial visual, strictly NO embedded text, NO labels, NO watermarks",
     }
     lang_exclusion = (
         "with zero Marathi or Hindi words."
@@ -450,7 +487,7 @@ def generate_gamma_deck_pngs(
         f"typography style across EVERY slide in this deck—do NOT alternate between dark navy slides "
         f"and white slides. Never generate text, labels, or signboards inside AI illustrations. "
         f"Use clean native Gamma tables, donut/bar charts, big stat callouts, and 3-step cards for all "
-        f"text and numbers. Write 100% of slide headings, chart labels, and body copy strictly in "
+        f"text and numbers instead of tiny narrow chevron bars. Write 100% of slide headings, chart labels, and body copy strictly in "
         f"{language} ({language_code}) {lang_exclusion}"
     )
 
@@ -506,7 +543,7 @@ def generate_gamma_deck_pngs(
                         json_body={
                             "gammaId": clean_tpl,
                             "prompt": f"{input_text}\n\n{consistency_instructions}",
-                            "imageOptions": image_options,
+                            "imageOptions": template_image_options,
                             "additionalInstructions": consistency_instructions,
                             "exportAs": "png",
                         },

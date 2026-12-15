@@ -113,9 +113,13 @@ jobs:
           HEYGEN_API_KEY: ${{ secrets.HEYGEN_API_KEY }}
           FAL_API_KEY: ${{ secrets.FAL_API_KEY }}
           GAMMA_API_KEY: ${{ secrets.GAMMA_API_KEY }}
+          NEXTJS_APP_URL: ${{ secrets.NEXTJS_APP_URL }}
+          VIDEO_WEBHOOK_SECRET: ${{ secrets.VIDEO_WEBHOOK_SECRET }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           JOB_ID: ${{ github.event.client_payload.job_id || inputs.job_id }}
+          JOB_TOKEN: ${{ github.event.client_payload.job_token }}
           INPUT_RENDER_MODE: ${{ inputs.render_mode }}
           INPUT_PAYLOAD_JSON: ${{ inputs.payload_json }}
           RENDER_STYLE: ${{ inputs.render_style || github.event.client_payload.render_style || 'hybrid' }}
@@ -157,9 +161,13 @@ jobs:
 
       - name: Upload to Supabase Storage
         env:
+          NEXTJS_APP_URL: ${{ secrets.NEXTJS_APP_URL }}
+          VIDEO_WEBHOOK_SECRET: ${{ secrets.VIDEO_WEBHOOK_SECRET }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           JOB_ID: ${{ github.event.client_payload.job_id || inputs.job_id }}
+          JOB_TOKEN: ${{ github.event.client_payload.job_token }}
           TENANT_ID: ${{ github.event.client_payload.tenant_id || github.event.client_payload.tenantId }}
           RENDER_STYLE: ${{ inputs.render_style || github.event.client_payload.render_style || 'hybrid' }}
         run: |
@@ -187,6 +195,7 @@ jobs:
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
           VIDEO_WEBHOOK_SECRET: ${{ secrets.VIDEO_WEBHOOK_SECRET }}
           JOB_ID: ${{ github.event.client_payload.job_id || inputs.job_id }}
+          JOB_TOKEN: ${{ github.event.client_payload.job_token }}
           TENANT_ID: ${{ github.event.client_payload.tenant_id || github.event.client_payload.tenantId }}
           SUPABASE_BASE_URL: ${{ secrets.SUPABASE_URL }}
           JOB_STATUS: ${{ job.status }}
@@ -213,6 +222,7 @@ jobs:
           pdata = raw_payload.get("client_payload", raw_payload) if isinstance(raw_payload, dict) else {}
 
           job_id = os.environ.get("JOB_ID") or str(pdata.get("job_id") or pdata.get("jobId") or "")
+          job_token = (os.environ.get("JOB_TOKEN") or str(pdata.get("job_token") or "")).strip()
           tenant_id = os.environ.get("TENANT_ID") or str(pdata.get("tenant_id") or pdata.get("tenantId") or "")
           base = os.environ.get("SUPABASE_BASE_URL", "").rstrip("/")
           status = os.environ.get("FINAL_STATUS", "failed")
@@ -248,6 +258,7 @@ jobs:
               "jobId": job_id,
               "tenantId": tenant_id,
               "job_id": job_id,
+              "job_token": job_token,
               "tenant_id": tenant_id,
               "status": status,
               "videoUrl": final_url,
@@ -260,6 +271,12 @@ jobs:
           for k in ("study_pdf_url", "pptx_url", "carousel_urls", "gamma_id", "gamma_url", "gamma_credits_used", "variations", "thumbnail_url", "reel_cover_url", "stitched_video_url", "is_stitched_master", "chapter_count", "total_duration_sec", "stitched_cover_url", "clips", "mode"):
               if k in res and res[k] is not None:
                   body[k] = res[k]
+
+          if meta.get("contains_synthetic_media") or res.get("contains_synthetic_media"):
+              body["contains_synthetic_media"] = True
+          stock_attrs = meta.get("stock_attributions") or res.get("stock_attributions")
+          if isinstance(stock_attrs, list) and stock_attrs:
+              body["stock_attributions"] = stock_attrs
 
           srt_candidate = str(meta.get("srt_path") or (f"/tmp/video-job/{job_id}.srt" if job_id else "") or "/tmp/video-job/final.srt")
           if srt_candidate and os.path.isfile(srt_candidate):
@@ -275,6 +292,7 @@ jobs:
           )
 
           SECRET=$(printf '%s' "${VIDEO_WEBHOOK_SECRET:-$WEBHOOK_SECRET}" | tr -d '\r\n' | xargs)
+          JOB_TOKEN_HDR=$(printf '%s' "${JOB_TOKEN}" | tr -d '\r\n' | xargs)
           echo "Posting webhook to: $WEBHOOK_URL"
           rm -f /tmp/webhook_resp.txt
           HTTP_CODE=$(curl -sS --max-time 30 --retry 3 --retry-delay 3 --retry-all-errors \
@@ -282,6 +300,7 @@ jobs:
             -X POST "$WEBHOOK_URL" \
             -H "Content-Type: application/json" \
             -H "x-webhook-secret: $SECRET" \
+            -H "x-job-token: $JOB_TOKEN_HDR" \
             -H "Authorization: Bearer $SECRET" \
             -d "$WEBHOOK_BODY" || true)
 

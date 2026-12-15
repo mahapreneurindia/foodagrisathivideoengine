@@ -14,8 +14,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from course_engine.tts_engine import create_silence_wav, get_audio_duration
-from ugc_engine.render_ugc import _synthesize_ugc_tts
+from course_engine.tts_engine import create_silence_wav, get_audio_duration, synthesize_chapter_audio
 
 GAMMA_API_BASE = "https://public-api.gamma.app/v1.0"
 WORK_DIR = "/tmp/video-job"
@@ -36,6 +35,19 @@ def _resolve_gamma_and_tts_lang(raw_lang: str) -> tuple[str, str, str]:
     if low in ("hi", "hi-in", "hindi"):
         return "hi", "Hindi", "hi-IN"
     return "en", "English", "en-IN"
+
+
+def _build_gamma_image_options(raw_source: str | None) -> dict:
+    """Build Gamma imageOptions from pexels | pictographic | aiGenerated (default pexels)."""
+    norm = (raw_source or "pexels").strip()
+    if norm == "aiGenerated":
+        return {
+            "source": "aiGenerated",
+            "style": "clean minimalist editorial illustration, strictly NO embedded text, NO words, NO labels, NO watermarks",
+        }
+    if norm == "pictographic":
+        return {"source": "pictographic"}
+    return {"source": "pexels"}
 
 
 def _gamma_headers(api_key: str) -> dict[str, str]:
@@ -159,6 +171,56 @@ def _extract_pptx_slide_texts(pptx_path: str) -> list[str]:
     return texts
 
 
+def _prepare_course_watermark(
+    brand_logo_url: str,
+    brand_display_name: str,
+    out_png: str,
+) -> str | None:
+    """Download logo or render text watermark at ~110px width and ~0.35 opacity for bottom-right overlay."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_png)), exist_ok=True)
+    url = (brand_logo_url or "").strip()
+    if url.startswith(("http://", "https://")):
+        try:
+            raw_p = f"{out_png}.raw"
+            resp = requests.get(url, timeout=15, stream=True)
+            if resp.status_code == 200:
+                with open(raw_p, "wb") as fh:
+                    for ch in resp.iter_content(chunk_size=32768):
+                        if ch:
+                            fh.write(ch)
+                img = Image.open(raw_p).convert("RGBA")
+                w, h = img.size
+                if w > 0 and h > 0:
+                    new_w = 110
+                    new_h = max(16, int(round(h * (new_w / float(w)))))
+                    img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+                    r, g, b, a = img.split()
+                    a = a.point(lambda px: int(px * 0.35))
+                    Image.merge("RGBA", (r, g, b, a)).save(out_png, "PNG")
+                    return out_png
+        except Exception as exc:
+            print(f"Course watermark logo skipped ({exc}); checking text fallback.")
+
+    name = (brand_display_name or "").strip()
+    if name:
+        img = Image.new("RGBA", (220, 42), (15, 23, 42, 90))
+        draw = ImageDraw.Draw(img)
+        font = ImageFont.load_default()
+        for fp in (
+            "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        ):
+            if os.path.isfile(fp):
+                font = ImageFont.truetype(fp, 18)
+                break
+        draw.text((14, 10), name[:20], fill=(255, 255, 255, 95), font=font)
+        img.save(out_png, "PNG")
+        return out_png
+    return None
+
+
 def _compile_stillimage_mp4(
     png_paths: list[str],
     wav_paths: list[str],
@@ -166,48 +228,53 @@ def _compile_stillimage_mp4(
     out_mp4: str,
     width: int = 1920,
     height: int = 1080,
+    watermark_png: str | None = None,
 ) -> str:
-    """Compile slide PNGs + narration WAVs into a 30fps H.264 MP4 with -tune stillimage & 0.4s crossfades."""
+    """Compile slide PNGs + narration WAVs into 30fps H.264 MP4 with tail padding, apad/fade & watermark."""
     if not png_paths:
         raise RuntimeError("No slide PNGs available for MP4 compilation.")
 
     n = min(len(png_paths), len(wav_paths))
     png_paths = png_paths[:n]
     wav_paths = wav_paths[:n]
-    durations = [max(1.0, d) for d in durations[:n]]
+    audio_durs = [max(1.0, get_audio_duration(w)) for w in wav_paths]
+    fade_d = 0.4
+    # Pad every slide (+0.35s) and final takeaway slide (+1.0s), plus xfade overlap
+    durations = [
+        round(audio_durs[i] + (1.0 if i == n - 1 else 0.35 + (fade_d if n > 1 else 0.0)), 3)
+        for i in range(n)
+    ]
 
     os.makedirs(os.path.dirname(os.path.abspath(out_mp4)), exist_ok=True)
-    fade_d = 0.4
+    has_wm = bool(watermark_png and os.path.isfile(watermark_png))
 
     if n == 1:
-        cmd = [
-            "ffmpeg",
-            "-loop", "1", "-t", f"{durations[0]:.3f}", "-i", png_paths[0],
-            "-i", wav_paths[0],
-            "-vf", f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p",
-            "-af", "aresample=44100,loudnorm=I=-16:TP=-1.5:LRA=11",
-            "-c:v", "libx264",
-            "-tune", "stillimage",
-            "-preset", "medium",
-            "-crf", "24",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
-            "-b:a", "128k",
-            "-movflags", "+faststart",
-            "-shortest",
-            "-y",
-            out_mp4,
-        ]
+        total_v = durations[0]
+        fade_st = max(0.2, audio_durs[0] + 0.30)
+        vf = f"[0:v]scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p"
+        cmd = ["ffmpeg", "-loop", "1", "-t", f"{total_v:.3f}", "-i", png_paths[0], "-i", wav_paths[0]]
+        if has_wm:
+            cmd.extend(["-i", watermark_png])
+            vf += "[vbase];[vbase][2:v]overlay=W-w-24:H-h-24,format=yuv420p[vout]"
+        else:
+            vf += "[vout]"
+        af = f"[1:a]aresample=44100,apad=pad_dur=0.6,afade=t=out:st={fade_st:.3f}:d=0.30,loudnorm=I=-16:TP=-1.5:LRA=11[aout]"
+        cmd.extend([
+            "-filter_complex", f"{vf};{af}",
+            "-map", "[vout]", "-map", "[aout]",
+            "-c:v", "libx264", "-tune", "stillimage", "-preset", "medium", "-crf", "24", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", "-t", f"{total_v:.3f}", "-y", out_mp4,
+        ])
         subprocess.run(cmd, check=True)
         return out_mp4
 
-    # Build individual padded video clips + concat audio, or xfade filtergraph
     cmd: list[str] = ["ffmpeg"]
     for i in range(n):
-        seg_t = durations[i] + (fade_d if i < n - 1 else 0.0)
-        cmd.extend(["-loop", "1", "-t", f"{seg_t:.3f}", "-i", png_paths[i]])
+        cmd.extend(["-loop", "1", "-t", f"{durations[i]:.3f}", "-i", png_paths[i]])
     for i in range(n):
         cmd.extend(["-i", wav_paths[i]])
+    if has_wm:
+        cmd.extend(["-i", watermark_png])
 
     filter_parts: list[str] = []
     for i in range(n):
@@ -216,11 +283,10 @@ def _compile_stillimage_mp4(
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p,setsar=1[v{i}]"
         )
 
-    # Chain xfade transitions (0.4s smooth crossfade)
     prev_v = "v0"
     offset = max(0.2, durations[0] - fade_d)
     for i in range(1, n):
-        out_v = "vout" if i == n - 1 else f"vx{i}"
+        out_v = "vfinal" if (i == n - 1 and has_wm) else ("vout" if i == n - 1 else f"vx{i}")
         filter_parts.append(
             f"[{prev_v}][v{i}]xfade=transition=fade:duration={fade_d:.2f}:offset={offset:.3f}[{out_v}]"
         )
@@ -228,47 +294,46 @@ def _compile_stillimage_mp4(
         if i < n - 1:
             offset += max(0.2, durations[i] - fade_d)
 
-    # Concatenate and normalize audio streams
-    audio_inputs = "".join(f"[{n + i}:a]aresample=44100[a{i}];" for i in range(n))
+    if has_wm:
+        wm_idx = 2 * n
+        filter_parts.append(f"[{prev_v}][{wm_idx}:v]overlay=W-w-24:H-h-24,format=yuv420p[vout]")
+        prev_v = "vout"
+
+    # Pad 0.2s breath between slides, apad=0.6s + 0.3s fade-out at end
+    audio_inputs = "".join(f"[{n + i}:a]aresample=44100,apad=pad_dur=0.20,atrim=0:{audio_durs[i] + 0.20:.3f}[a{i}];" for i in range(n))
     audio_concat = "".join(f"[a{i}]" for i in range(n))
+    total_aud_est = sum(audio_durs) + 0.20 * n
+    fade_st = max(0.3, total_aud_est + 0.25)
     filter_parts.append(
-        f"{audio_inputs}{audio_concat}concat=n={n}:v=0:a=1,loudnorm=I=-16:TP=-1.5:LRA=11[aout]"
+        f"{audio_inputs}{audio_concat}concat=n={n}:v=0:a=1,apad=pad_dur=0.6,afade=t=out:st={fade_st:.3f}:d=0.30,loudnorm=I=-16:TP=-1.5:LRA=11[aout]"
     )
 
+    total_video_dur = sum(durations) - (n - 1) * fade_d
     cmd.extend(
         [
-            "-filter_complex",
-            ";".join(filter_parts),
-            "-map",
-            f"[{prev_v}]",
-            "-map",
-            "[aout]",
-            "-c:v",
-            "libx264",
-            "-tune",
-            "stillimage",
-            "-preset",
-            "medium",
-            "-crf",
-            "24",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-            "-movflags",
-            "+faststart",
-            "-y",
-            out_mp4,
+            "-filter_complex", ";".join(filter_parts),
+            "-map", f"[{prev_v}]", "-map", "[aout]",
+            "-c:v", "libx264", "-tune", "stillimage", "-preset", "medium", "-crf", "24", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", "-t", f"{total_video_dur:.3f}", "-y", out_mp4,
         ]
     )
     subprocess.run(cmd, check=True)
     return out_mp4
 
 
-def _upload_artifact(local_path: str, object_subpath: str, content_type: str) -> str:
-    """Upload an artifact to Supabase Storage with x-upsert: true and PUT fallback."""
+def _upload_artifact(
+    local_path: str,
+    object_subpath: str,
+    content_type: str,
+    tenant_id: str = "default",
+    job_id: str = "gamma_job",
+) -> str:
+    """Upload an artifact via Next.js signed-upload-url (primary) or SUPABASE_SERVICE_KEY (fallback)."""
+    scripts_dir = os.path.join(REPO_ROOT, "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from upload_to_supabase import upload_single_file
+
     supabase_url = (os.environ.get("SUPABASE_URL") or "").rstrip("/")
     supabase_key = (
         os.environ.get("SUPABASE_SERVICE_KEY")
@@ -276,27 +341,16 @@ def _upload_artifact(local_path: str, object_subpath: str, content_type: str) ->
         or ""
     ).strip()
     bucket = (os.environ.get("SUPABASE_STORAGE_BUCKET") or "media").strip() or "media"
-    if not supabase_url or not supabase_key:
-        raise RuntimeError("SUPABASE_URL or SUPABASE_SERVICE_KEY is missing.")
-
-    endpoint = f"{supabase_url}/storage/v1/object/{bucket}/{object_subpath}"
-    headers = {
-        "Authorization": f"Bearer {supabase_key}",
-        "apikey": supabase_key,
-        "Content-Type": content_type,
-        "x-upsert": "true",
-    }
-    print(f"Uploading {local_path} -> {endpoint}")
-    with open(local_path, "rb") as fh:
-        resp = requests.post(endpoint, headers=headers, data=fh, timeout=180)
-    if resp.status_code in (400, 409) and (
-        "KeyAlreadyExists" in resp.text or "Duplicate" in resp.text
-    ):
-        with open(local_path, "rb") as fh:
-            resp = requests.put(endpoint, headers=headers, data=fh, timeout=180)
-    if resp.status_code not in (200, 201):
-        raise RuntimeError(f"Supabase upload failed ({resp.status_code}): {resp.text}")
-    return f"{supabase_url}/storage/v1/object/public/{bucket}/{object_subpath}"
+    return upload_single_file(
+        file_path=local_path,
+        job_id=job_id,
+        supabase_url=supabase_url,
+        supabase_key=supabase_key,
+        bucket=bucket,
+        content_type=content_type,
+        object_key=object_subpath,
+        tenant_id=tenant_id,
+    )
 
 
 def main() -> None:
@@ -316,10 +370,15 @@ def main() -> None:
     if isinstance(data.get("script_data"), dict):
         data = {**data, **data["script_data"]}
 
+    from engine.gamma_deck import resolve_gamma_api_key
+
     job_id = str(data.get("job_id") or os.environ.get("JOB_ID") or "gamma_job").strip()
-    gamma_api_key = str(data.get("gamma_api_key") or os.environ.get("GAMMA_API_KEY") or "").strip()
+    job_token = str(os.environ.get("JOB_TOKEN") or data.get("job_token") or "").strip()
+    if job_token and not os.environ.get("JOB_TOKEN"):
+        os.environ["JOB_TOKEN"] = job_token
+    gamma_api_key = resolve_gamma_api_key(data)
     if not gamma_api_key:
-        raise RuntimeError("GAMMA_API_KEY is missing from payload and environment.")
+        raise RuntimeError("GAMMA_API_KEY is missing from environment, job-config, and payload.")
 
     render_mode = str(data.get("render_mode") or "gamma_course").strip().lower()
     gamma_mode = str(
@@ -332,10 +391,13 @@ def main() -> None:
     raw_language = str(data.get("language") or "en-IN").strip()
     gamma_lang, lang_label, language = _resolve_gamma_and_tts_lang(raw_language)
     lang_rule = (
-        f"Write 100% of slide headings, bullets, examples, and labels strictly in {lang_label} ({gamma_lang})."
+        f"Write 100% of slide headings, bullets, examples, and labels strictly in {lang_label} ({gamma_lang}). "
+        f"Use clean, minimalist editorial illustrations or photography with NO embedded text or gibberish labels "
+        f"inside images; keep all data in clean tables/cards instead of tiny narrow chevron bars."
     )
     speaker = data.get("speaker")
-    image_source = str(data.get("image_source") or "aiGenerated").strip()
+    image_source = str(data.get("imageSource") or data.get("image_source") or "pexels").strip()
+    gamma_image_options = _build_gamma_image_options(image_source)
     export_study_pdf = bool(data.get("export_study_pdf", True))
     export_pptx = bool(data.get("export_pptx", False))
     sarvam_api_key = os.environ.get("SARVAM_API_KEY", "").strip()
@@ -377,7 +439,7 @@ def main() -> None:
             "format": "social",
             "cardOptions": {"dimensions": dimensions},
             "textOptions": {"language": gamma_lang},
-            "imageOptions": {"source": image_source},
+            "imageOptions": gamma_image_options,
             "additionalInstructions": lang_rule,
             "exportAs": "png",
         }
@@ -407,7 +469,7 @@ def main() -> None:
             "format": "presentation",
             "cardOptions": {"dimensions": "16x9"},
             "textOptions": {"language": gamma_lang},
-            "imageOptions": {"source": image_source},
+            "imageOptions": gamma_image_options,
             "additionalInstructions": lang_rule,
             "exportAs": "png",
         }
@@ -480,20 +542,32 @@ def main() -> None:
             if len(narrations) < len(png_paths):
                 narrations.extend([""] * (len(png_paths) - len(narrations)))
 
+        bk = data.get("brand_kit") if isinstance(data.get("brand_kit"), dict) else {}
+        wm_url = str(data.get("brandLogoUrl") or data.get("watermarkUrl") or bk.get("logo_url") or "").strip()
+        wm_name = str(data.get("brandDisplayName") or bk.get("brand_name") or "").strip()
+        wm_png = _prepare_course_watermark(wm_url, wm_name, os.path.join(gamma_dir, "course_wm.png"))
+
         wav_paths: list[str] = []
         durations: list[float] = []
         for idx in range(len(png_paths)):
             txt = narrations[idx] if idx < len(narrations) else ""
             wav_p = os.path.join(gamma_dir, f"slide_{idx:02d}.wav")
             if txt:
-                _, dur = _synthesize_ugc_tts(txt, wav_p, language, speaker, sarvam_api_key)
+                _, dur = synthesize_chapter_audio(
+                    text=txt,
+                    output_path=wav_p,
+                    language=language,
+                    voice_provider="sarvam",
+                    voice_id=speaker,
+                    sarvam_api_key=sarvam_api_key,
+                )
             else:
                 create_silence_wav(wav_p, 3.0)
                 dur = get_audio_duration(wav_p)
             wav_paths.append(wav_p)
             durations.append(dur)
 
-        _compile_stillimage_mp4(png_paths, wav_paths, durations, args.output, width=1920, height=1080)
+        _compile_stillimage_mp4(png_paths, wav_paths, durations, args.output, width=1920, height=1080, watermark_png=wm_png)
         mp4_url = _upload_artifact(args.output, f"{job_id}/final.mp4", "video/mp4")
         result_payload["video_url"] = mp4_url
         result_payload["supabase_url"] = mp4_url

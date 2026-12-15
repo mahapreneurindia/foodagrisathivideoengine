@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +17,9 @@ COMMONS_API_URL = "https://commons.wikimedia.org/w/api.php"
 OPENVERSE_API_URL = "https://api.openverse.org/v1/images/"
 COVERR_API_URL = "https://api.coverr.co/videos"
 UNSPLASH_API_URL = "https://api.unsplash.com/search/photos"
-GEMINI_IMAGE_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent"
+GEMINI_IMAGE_MODELS = ("gemini-3.1-flash-image-preview", "gemini-3.1-flash-image")
+GEMINI_IMAGE_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_IMAGE_MODELS[0]}:generateContent"
+GEMINI_TEXT_FALLBACK_MODELS = ["gemini-3.8-flash", "gemini-3.1-flash-lite-preview", "gemini-2.5-flash"]
 
 _BAD_COMMONS_TERMS = (
     "svg", "icon", "logo", "diagram", "chart", "flag_of", "coat_of_arms", "locator", "map_of",
@@ -88,12 +91,81 @@ def search_coverr_videos(
     return out
 
 
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_RESTRICTED_LICENSE_RE = re.compile(
+    r"(?:^|[\s\-_/,;:])(nc|nd|sa)(?:$|[\s\-_/,;:])|non[\s\-]?commercial|no[\s\-]?deriv|share[\s\-]?alike|gfdl|all rights reserved|fair use|copyrighted|restricted",
+    re.IGNORECASE,
+)
+_ALLOWED_PD_CC0 = {
+    "public domain",
+    "pd",
+    "pdm",
+    "public domain mark",
+    "public_domain",
+    "cc0",
+    "cc-0",
+    "cc 0",
+    "cc0 1.0",
+    "cc0-1.0",
+    "cc0 1.0 universal",
+}
+_ALLOWED_CC_BY = {
+    "by",
+    "cc-by",
+    "cc by",
+    "cc-by-4.0",
+    "cc by 4.0",
+    "cc-by 4.0",
+    "cc-by-3.0",
+    "cc by 3.0",
+    "cc-by 3.0",
+    "cc-by-2.5",
+    "cc by 2.5",
+    "cc-by-2.0",
+    "cc by 2.0",
+    "cc-by 2.0",
+    "cc-by-1.0",
+    "cc by 1.0",
+    "cc-by 1.0",
+}
+
+
+def _strip_html(val: Any) -> str:
+    return re.sub(r"\s+", " ", _HTML_TAG_RE.sub(" ", str(val or ""))).strip()
+
+
+def is_commercial_safe_license(raw_license: str, version: str = "") -> tuple[bool, str, bool]:
+    """Return (is_allowed, normalized_label, needs_attribution) for PD/CC0/CC BY only."""
+    cleaned = _strip_html(raw_license).lower()
+    if not cleaned:
+        return False, "", False
+    if _RESTRICTED_LICENSE_RE.search(cleaned):
+        return False, "", False
+
+    norm_space = re.sub(r"[\s_]+", " ", cleaned).strip()
+    norm_hyphen = norm_space.replace(" ", "-")
+
+    if norm_space in _ALLOWED_PD_CC0 or norm_hyphen in _ALLOWED_PD_CC0:
+        label = "CC0" if "cc0" in norm_space or "cc-0" in norm_hyphen or "cc 0" in norm_space else "Public Domain"
+        return True, label, False
+
+    if norm_space in _ALLOWED_CC_BY or norm_hyphen in _ALLOWED_CC_BY:
+        ver = str(version or "").strip()
+        if not ver:
+            m = re.search(r"([1-4]\.\d)", norm_space)
+            ver = m.group(1) if m else ""
+        label = f"CC BY {ver}".strip() if ver else "CC BY"
+        return True, label, True
+
+    return False, "", False
+
+
 def search_wikimedia_media(
     query: str,
     min_width: int = 800,
     cache_dir: str = "/tmp/broll_cache",
 ) -> list[dict[str, Any]]:
-    """Tier 2 (Zero-Key): Search Wikimedia Commons for free MP4/WebM videos, then high-res photos."""
+    """Tier 2 (Zero-Key): Search Wikimedia Commons for PD/CC0/CC BY videos and photos."""
     if not query:
         return []
     results: list[dict[str, Any]] = []
@@ -132,10 +204,49 @@ def search_wikimedia_media(
                 w = int(ii.get("width") or 0)
                 if not url or w < min_w:
                     continue
+
+                ext = ii.get("extmetadata") or {}
+                raw_lic = (
+                    (ext.get("LicenseShortName") or {}).get("value")
+                    or (ext.get("License") or {}).get("value")
+                    or ""
+                )
+                allowed, lic_label, needs_attr = is_commercial_safe_license(raw_lic)
+                if not allowed:
+                    continue
+
+                title_clean = _strip_html((ext.get("ObjectName") or {}).get("value") or page.get("title") or "").removeprefix("File:")
+                author_clean = _strip_html((ext.get("Artist") or {}).get("value") or "") or "Wikimedia Commons Contributor"
+                source_url = str(ii.get("descriptionurl") or url).strip()
+                attribution = {
+                    "title": title_clean or f"Wikimedia {page_id}",
+                    "author": author_clean,
+                    "license": lic_label,
+                    "sourceUrl": source_url,
+                }
+
                 if kind == "video" and mime in ("video/mp4", "video/webm"):
-                    results.append({"id": f"wm_v_{page_id}", "kind": "video", "url": url, "mime": mime, "width": w})
+                    results.append({
+                        "id": f"wm_v_{page_id}",
+                        "kind": "video",
+                        "url": url,
+                        "mime": mime,
+                        "width": w,
+                        "license": lic_label,
+                        "needs_attribution": needs_attr,
+                        "attribution": attribution,
+                    })
                 elif kind == "image" and mime in ("image/jpeg", "image/png", "image/webp"):
-                    results.append({"id": f"wm_p_{page_id}", "kind": "image", "url": url, "mime": mime, "width": w})
+                    results.append({
+                        "id": f"wm_p_{page_id}",
+                        "kind": "image",
+                        "url": url,
+                        "mime": mime,
+                        "width": w,
+                        "license": lic_label,
+                        "needs_attribution": needs_attr,
+                        "attribution": attribution,
+                    })
         except Exception as exc:
             print(f"Wikimedia {kind} search warning for '{query}': {exc}")
     return results
@@ -146,19 +257,25 @@ def search_openverse_images(
     min_width: int = 800,
     cache_dir: str = "/tmp/broll_cache",
 ) -> list[dict[str, Any]]:
-    """Tier 3 (Zero-Key): Query Openverse public image API anonymously."""
+    """Tier 3 (Zero-Key): Query Openverse public image API filtered to PD/CC0/CC BY."""
     if not query:
         return []
     data = _cached_json_get(
         OPENVERSE_API_URL,
-        {"q": query, "page_size": 8},
+        {"q": query, "page_size": 8, "license": "pdm,cc0,by"},
         headers={},
-        cache_tag="openverse",
+        cache_tag="openverse_cc",
         cache_dir=cache_dir,
     )
     out: list[dict[str, Any]] = []
     for item in data.get("results") or []:
         if not isinstance(item, dict):
+            continue
+        allowed, lic_label, needs_attr = is_commercial_safe_license(
+            str(item.get("license") or ""),
+            version=str(item.get("license_version") or ""),
+        )
+        if not allowed:
             continue
         url = str(item.get("url") or "").strip()
         w = int(item.get("width") or 0)
@@ -167,7 +284,21 @@ def search_openverse_images(
         low = url.lower().split("?")[0]
         if low.endswith((".svg", ".gif")):
             continue
-        out.append({"id": f"ov_{item.get('id', len(out))}", "kind": "image", "url": url, "width": w})
+        source_url = str(item.get("foreign_landing_url") or url).strip()
+        out.append({
+            "id": f"ov_{item.get('id', len(out))}",
+            "kind": "image",
+            "url": url,
+            "width": w,
+            "license": lic_label,
+            "needs_attribution": needs_attr,
+            "attribution": {
+                "title": str(item.get("title") or "").strip() or f"Openverse {item.get('id', '')}".strip(),
+                "author": str(item.get("creator") or "").strip() or "Openverse Contributor",
+                "license": lic_label,
+                "sourceUrl": source_url,
+            },
+        })
     return out
 
 
@@ -205,7 +336,7 @@ def generate_gemini_scene_still(
     aspect_ratio: str = "16:9",
     out_img: str = "",
 ) -> str | None:
-    """Tier 5: Generate a text-free photorealistic scene still via Gemini 2.5 Flash Image."""
+    """Tier 5: Generate a text-free photorealistic scene still via Gemini 3.1 Flash Image (with fallback)."""
     if not api_key or not visual_cue or not out_img:
         return None
     ar = "9:16" if aspect_ratio == "9:16" else "16:9"
@@ -213,32 +344,35 @@ def generate_gemini_scene_still(
         f"Photorealistic editorial photograph of {visual_cue}. "
         f"Aspect ratio {ar}. Clean natural lighting, Indian context, no text, no watermarks, no logos."
     )
-    try:
-        resp = requests.post(
-            f"{GEMINI_IMAGE_URL}?key={api_key}",
-            headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
-            json={
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"responseModalities": ["IMAGE"]},
-            },
-            timeout=45,
-        )
-        if resp.status_code != 200:
-            print(f"Gemini still skipped (HTTP {resp.status_code}): {resp.text[:160]}")
-            return None
-        cands = resp.json().get("candidates") or []
-        parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
-        b64 = ""
-        for p in parts:
-            inline = p.get("inlineData") or p.get("inline_data") or {}
-            if inline.get("data"):
-                b64 = inline["data"]
-                break
-        if not b64:
-            return None
-        os.makedirs(os.path.dirname(os.path.abspath(out_img)), exist_ok=True)
-        Path(out_img).write_bytes(base64.b64decode(b64))
-        return out_img if os.path.getsize(out_img) > 512 else None
-    except Exception as exc:
-        print(f"Gemini still generation skipped ({exc})")
-        return None
+    for model_id in GEMINI_IMAGE_MODELS:
+        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent"
+        try:
+            resp = requests.post(
+                f"{endpoint}?key={api_key}",
+                headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+                json={
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": {"responseModalities": ["IMAGE"]},
+                },
+                timeout=45,
+            )
+            if resp.status_code != 200:
+                print(f"Gemini still ({model_id}) skipped (HTTP {resp.status_code}): {resp.text[:160]}")
+                continue
+            cands = resp.json().get("candidates") or []
+            parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
+            b64 = ""
+            for p in parts:
+                inline = p.get("inlineData") or p.get("inline_data") or {}
+                if inline.get("data"):
+                    b64 = inline["data"]
+                    break
+            if not b64:
+                continue
+            os.makedirs(os.path.dirname(os.path.abspath(out_img)), exist_ok=True)
+            Path(out_img).write_bytes(base64.b64decode(b64))
+            if os.path.getsize(out_img) > 512:
+                return out_img
+        except Exception as exc:
+            print(f"Gemini still ({model_id}) skipped ({exc})")
+    return None
