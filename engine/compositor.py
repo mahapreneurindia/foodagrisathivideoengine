@@ -552,6 +552,7 @@ def render_ugc_clone_video(
     bgm_enabled: bool = True,
     brand_kit: dict[str, Any] | None = None,
     pacing_preset: str = "standard",
+    language: str = "mr-IN",
 ) -> dict[str, Any]:
     """Orchestrate ugc_clone mode (LatentSync / Kling Avatar v2 + split-screen + fallback)."""
     os.makedirs(work_dir, exist_ok=True)
@@ -575,22 +576,13 @@ def render_ugc_clone_video(
     accent_hex = (brand_kit or {}).get("accent_hex") or "#F59E0B"
     split_ratio = float(ugc_config.get("split_ratio") or (0.45 if canvas_h > canvas_w else 0.42))
 
-    scene_roles = {
-        str(
-            it.get("speaker_role")
-            or (it.get("scene_data") or {}).get("speaker")
-            or ""
-        ).strip().lower()
-        for it in timeline_items
-    }
-    has_multi_speaker = len(scene_roles & {"host", "expert"}) >= 2
-
     scene_mp4s: list[str] = []
     durations: list[float] = []
     staged_objects: list[str] = []
     avatar_scenes = 0
     fallback_scenes = 0
     total_duration = 0.0
+    global_srt_words: list[dict[str, Any]] = []
 
     try:
         for idx, item in enumerate(timeline_items):
@@ -599,13 +591,14 @@ def render_ugc_clone_video(
             shot["duration"] = dur
             shot["start_sec"] = round(total_duration, 3)
             shot["end_sec"] = round(total_duration + dur, 3)
+            scene_start_sec = total_duration
             total_duration += dur
             durations.append(dur)
 
             audio_path = audio_files[idx] if idx < len(audio_files) else ""
             narration_txt = str(
-            item.get("narration_script") or item.get("narration") or item.get("text") or ""
-        )
+                item.get("narration_script") or item.get("narration") or item.get("text") or ""
+            )
             mouth_cues = extract_mouth_cues(audio_path, fps=15) if audio_path and os.path.exists(audio_path) else [0]
             captions = [{"start": 0.0, "end": round(dur, 2), "text": narration_txt}]
             extra_terms = [brand_kit.get("brand_name", "")] if isinstance(brand_kit, dict) and brand_kit.get("brand_name") else []
@@ -618,30 +611,18 @@ def render_ugc_clone_video(
                 language=language or "mr-IN",
             )
             offset_ms = int(round(scene_start_sec * 1000.0))
-            global_caption_phrases: list[dict[str, Any]] = []
             for ph in caption_phrases:
-                ph_st_ms = offset_ms + int(round(float(ph.get("start") or 0.0) * 1000.0))
-                ph_en_ms = offset_ms + int(round(float(ph.get("end") or 0.0) * 1000.0))
-                g_words: list[dict[str, Any]] = []
                 for w in (ph.get("words") or []):
                     st_w = int(w["start_ms"]) if w.get("start_ms") is not None else int(round(float(w.get("start") or 0.0) * 1000.0))
                     en_w = int(w["end_ms"]) if w.get("end_ms") is not None else int(round(float(w.get("end") or 0.0) * 1000.0))
-                    w_obj = {
-                        "word": str(w.get("word") or w.get("text") or "").strip(),
-                        "text": str(w.get("text") or w.get("word") or "").strip(),
-                        "start_ms": offset_ms + st_w,
-                        "end_ms": offset_ms + max(st_w + 40, en_w),
-                    }
-                    g_words.append(w_obj)
-                    global_srt_words.append(w_obj)
-                global_caption_phrases.append(
-                    {
-                        **ph,
-                        "start_ms": ph_st_ms,
-                        "end_ms": max(ph_st_ms + 80, ph_en_ms),
-                        "words": g_words,
-                    }
-                )
+                    global_srt_words.append(
+                        {
+                            "word": str(w.get("word") or w.get("text") or "").strip(),
+                            "text": str(w.get("text") or w.get("word") or "").strip(),
+                            "start_ms": offset_ms + st_w,
+                            "end_ms": offset_ms + max(st_w + 40, en_w),
+                        }
+                    )
 
             layout = shot.get("ugc_layout", "proof_only")
             avatar_mp4: str | None = None
@@ -700,7 +681,6 @@ def render_ugc_clone_video(
                 )
                 scene_mp4s.append(scene_mp4)
             else:
-                # Proof-only or graceful fallback when FAL_API_KEY/avatar is unavailable
                 fallback_scenes += 1
                 hf_out, _vars_path = render_hyperframes_scene(
                     shot=shot,
@@ -759,6 +739,11 @@ def render_ugc_clone_video(
         master_audio_wav=final_audio,
         out_mp4=output_mp4,
         fade_sec=fade_sec,
+    )
+    print(
+        f"[AudioAudit] final_audio={_probe_audio_duration(final_audio):.2f}s "
+        f"video_full={sum(durations):.2f}s final_mp4={_probe_audio_duration(output_mp4):.2f}s",
+        flush=True,
     )
 
     return {
@@ -1117,6 +1102,7 @@ def render_ugc_clone_video(
     bgm_enabled: bool = True,
     brand_kit: dict[str, Any] | None = None,
     pacing_preset: str = "standard",
+    language: str = "mr-IN",
 ) -> dict[str, Any]:
     """Orchestrate ugc_clone mode (LatentSync / Kling Avatar v2 + split-screen + fallback)."""
     os.makedirs(work_dir, exist_ok=True)
@@ -1140,22 +1126,13 @@ def render_ugc_clone_video(
     accent_hex = (brand_kit or {}).get("accent_hex") or "#F59E0B"
     split_ratio = float(ugc_config.get("split_ratio") or (0.45 if canvas_h > canvas_w else 0.42))
 
-    scene_roles = {
-        str(
-            it.get("speaker_role")
-            or (it.get("scene_data") or {}).get("speaker")
-            or ""
-        ).strip().lower()
-        for it in timeline_items
-    }
-    has_multi_speaker = len(scene_roles & {"host", "expert"}) >= 2
-
     scene_mp4s: list[str] = []
     durations: list[float] = []
     staged_objects: list[str] = []
     avatar_scenes = 0
     fallback_scenes = 0
     total_duration = 0.0
+    global_srt_words: list[dict[str, Any]] = []
 
     try:
         for idx, item in enumerate(timeline_items):
@@ -1164,13 +1141,14 @@ def render_ugc_clone_video(
             shot["duration"] = dur
             shot["start_sec"] = round(total_duration, 3)
             shot["end_sec"] = round(total_duration + dur, 3)
+            scene_start_sec = total_duration
             total_duration += dur
             durations.append(dur)
 
             audio_path = audio_files[idx] if idx < len(audio_files) else ""
             narration_txt = str(
-            item.get("narration_script") or item.get("narration") or item.get("text") or ""
-        )
+                item.get("narration_script") or item.get("narration") or item.get("text") or ""
+            )
             mouth_cues = extract_mouth_cues(audio_path, fps=15) if audio_path and os.path.exists(audio_path) else [0]
             captions = [{"start": 0.0, "end": round(dur, 2), "text": narration_txt}]
             extra_terms = [brand_kit.get("brand_name", "")] if isinstance(brand_kit, dict) and brand_kit.get("brand_name") else []
@@ -1183,30 +1161,18 @@ def render_ugc_clone_video(
                 language=language or "mr-IN",
             )
             offset_ms = int(round(scene_start_sec * 1000.0))
-            global_caption_phrases: list[dict[str, Any]] = []
             for ph in caption_phrases:
-                ph_st_ms = offset_ms + int(round(float(ph.get("start") or 0.0) * 1000.0))
-                ph_en_ms = offset_ms + int(round(float(ph.get("end") or 0.0) * 1000.0))
-                g_words: list[dict[str, Any]] = []
                 for w in (ph.get("words") or []):
                     st_w = int(w["start_ms"]) if w.get("start_ms") is not None else int(round(float(w.get("start") or 0.0) * 1000.0))
                     en_w = int(w["end_ms"]) if w.get("end_ms") is not None else int(round(float(w.get("end") or 0.0) * 1000.0))
-                    w_obj = {
-                        "word": str(w.get("word") or w.get("text") or "").strip(),
-                        "text": str(w.get("text") or w.get("word") or "").strip(),
-                        "start_ms": offset_ms + st_w,
-                        "end_ms": offset_ms + max(st_w + 40, en_w),
-                    }
-                    g_words.append(w_obj)
-                    global_srt_words.append(w_obj)
-                global_caption_phrases.append(
-                    {
-                        **ph,
-                        "start_ms": ph_st_ms,
-                        "end_ms": max(ph_st_ms + 80, ph_en_ms),
-                        "words": g_words,
-                    }
-                )
+                    global_srt_words.append(
+                        {
+                            "word": str(w.get("word") or w.get("text") or "").strip(),
+                            "text": str(w.get("text") or w.get("word") or "").strip(),
+                            "start_ms": offset_ms + st_w,
+                            "end_ms": offset_ms + max(st_w + 40, en_w),
+                        }
+                    )
 
             layout = shot.get("ugc_layout", "proof_only")
             avatar_mp4: str | None = None
@@ -1265,7 +1231,6 @@ def render_ugc_clone_video(
                 )
                 scene_mp4s.append(scene_mp4)
             else:
-                # Proof-only or graceful fallback when FAL_API_KEY/avatar is unavailable
                 fallback_scenes += 1
                 hf_out, _vars_path = render_hyperframes_scene(
                     shot=shot,
@@ -1324,6 +1289,11 @@ def render_ugc_clone_video(
         master_audio_wav=final_audio,
         out_mp4=output_mp4,
         fade_sec=fade_sec,
+    )
+    print(
+        f"[AudioAudit] final_audio={_probe_audio_duration(final_audio):.2f}s "
+        f"video_full={sum(durations):.2f}s final_mp4={_probe_audio_duration(output_mp4):.2f}s",
+        flush=True,
     )
 
     return {
@@ -1527,6 +1497,7 @@ def render_2d_animation_video(
     brand_pronunciation: str = "",
     include_outro: bool = True,
     enable_sfx: bool = True,
+    mode: str = "",
 ) -> dict[str, Any]:
     """Orchestrate full 2D Explainer Animation render from timeline items to final MP4."""
     os.makedirs(work_dir, exist_ok=True)
@@ -1620,7 +1591,7 @@ def render_2d_animation_video(
             brand_pronunciation=brand_pronunciation,
         )
         outro_audio_dur = _probe_audio_duration(outro_wav)
-        outro_dur = max(2.6, round(outro_audio_dur + 0.95, 3))
+        outro_dur = max(2.8, round(outro_audio_dur + 0.90, 3))
         if os.path.isfile(master_audio_path) and os.path.isfile(outro_wav):
             merged_wav = os.path.join(work_dir, "master_with_outro.wav")
             subprocess.run(
@@ -1630,7 +1601,7 @@ def render_2d_animation_video(
                     "-i", outro_wav,
                     "-filter_complex",
                     "[0:a]aresample=22050,aformat=sample_rates=22050:channel_layouts=mono[b];"
-                    "anullsrc=r=22050:cl=mono:d=0.30[s1];"
+                    "anullsrc=r=22050:cl=mono:d=0.25[s1];"
                     "[1:a]aresample=22050,aformat=sample_rates=22050:channel_layouts=mono[o];"
                     "anullsrc=r=22050:cl=mono:d=0.65[s2];"
                     "[b][s1][o][s2]concat=n=4:v=0:a=1[out]",
@@ -1641,6 +1612,11 @@ def render_2d_animation_video(
                 stderr=subprocess.DEVNULL,
             )
             master_audio_for_mix = merged_wav
+            print(
+                f"[AudioAudit] audio_body={base_audio_dur:.2f}s audio_outro={outro_audio_dur:.2f}s "
+                f"audio_full={_probe_audio_duration(merged_wav):.2f}s",
+                flush=True,
+            )
 
     # Preserve 100% of every scene's audio + full Outro slide (no 60s truncation)
     xfade_overlap = max(0, len(timeline_items) - 1) * fade_sec
@@ -1654,6 +1630,9 @@ def render_2d_animation_video(
         f"target_video={target_video_dur:.2f}s scenes_sum={sum(durations):.2f}s",
         flush=True,
     )
+    is_long_form = (canvas_w > canvas_h) and (str(mode or "").strip().lower() == "long_form" or target_video_dur >= 180.0)
+    if is_long_form:
+        print(f"[2D-LongForm] Fast keyframe-state + ASS subtitle mode active ({canvas_w}x{canvas_h}, dur={target_video_dur:.1f}s)", flush=True)
 
     scene_roles = {
         str(
@@ -1809,6 +1788,8 @@ def render_2d_animation_video(
                 custom_image_path=item.get("skia_img"),
                 language=language or "mr-IN",
             )
+            if is_long_form:
+                html_doc = html_doc.replace("</head>", "<style>.caption-wrap{display:none!important;}</style></head>", 1)
             scene_html_path = os.path.join(work_dir, f"scene_{idx}.html")
             try:
                 with open(scene_html_path, "w", encoding="utf-8") as shf:
@@ -1817,6 +1798,9 @@ def render_2d_animation_video(
                     html_doc = shf.read()
             except Exception:
                 pass
+            n_bul = min(3, len(shot.get("bullets") or shot.get("points") or []) or 2)
+            span_kf = max(0.8, dur * 0.70 - 0.25)
+            kf_times = [0.05] + [round(0.25 + bi * (span_kf / max(1, n_bul)), 2) for bi in range(n_bul)] + [max(0.5, round(dur * 0.88, 2))]
             pw_tasks.append({
                 "idx": idx,
                 "html": html_doc,
@@ -1826,6 +1810,7 @@ def render_2d_animation_video(
                 "caption_phrases": caption_phrases,
                 "skia_img": item.get("skia_img"),
                 "is_outro": False,
+                "kf_times": kf_times,
             })
         else:
             fb_count += 1
@@ -1858,6 +1843,7 @@ def render_2d_animation_video(
             "dur": outro_dur,
             "out_mp4": outro_mp4,
             "is_outro": True,
+            "kf_times": [0.05, max(0.4, round(outro_dur * 0.6, 2))],
         })
 
     if pw_tasks:
@@ -1871,7 +1857,16 @@ def render_2d_animation_video(
                 with Playwright2DSession(canvas_w, canvas_h) as sess:
                     for t_item in worker_tasks:
                         try:
-                            sess.render_scene_mp4(t_item["html"], duration=t_item["dur"], out_mp4=t_item["out_mp4"], fps=15, out_fps=30)
+                            if is_long_form:
+                                sess.render_longform_keyframes_mp4(
+                                    t_item["html"],
+                                    duration=t_item["dur"],
+                                    keyframe_times=t_item.get("kf_times") or [0.05],
+                                    out_mp4=t_item["out_mp4"],
+                                    fps=30,
+                                )
+                            else:
+                                sess.render_scene_mp4(t_item["html"], duration=t_item["dur"], out_mp4=t_item["out_mp4"], fps=15, out_fps=30)
                             w_pw += 1
                             if t_item.get("is_outro"):
                                 outro_res = t_item["out_mp4"]
@@ -1972,12 +1967,56 @@ def render_2d_animation_video(
     ebu_master_wav = os.path.join(work_dir, "master_2d_ebu_r128.wav")
     final_audio = master_audio_ebu_r128(final_audio, ebu_master_wav)
 
+    ass_path: str | None = None
+    if is_long_form and global_srt_words:
+        ass_path = os.path.join(work_dir, "master_longform.ass")
+        try:
+            def _ass_ts(ms: int) -> str:
+                cs = max(0, int(round(ms / 10.0)))
+                h, rem = divmod(cs, 360000)
+                m, rem = divmod(rem, 6000)
+                s, c = divmod(rem, 100)
+                return f"{h}:{m:02d}:{s:02d}.{c:02d}"
+
+            ass_lines = [
+                "[Script Info]",
+                "ScriptType: v4.00+",
+                f"PlayResX: {canvas_w}",
+                f"PlayResY: {canvas_h}",
+                "WrapStyle: 2",
+                "",
+                "[V4+ Styles]",
+                "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+                "Style: Default,Noto Sans Devanagari,44,&H00FFFFFF,&H0000D4FF,&H00101828,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,80,80,54,1",
+                "",
+                "[Events]",
+                "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+            ]
+            for ci in range(0, len(global_srt_words), 6):
+                grp = global_srt_words[ci : ci + 6]
+                st_ms = int(grp[0].get("start_ms") or 0)
+                en_ms = max(st_ms + 250, int(grp[-1].get("end_ms") or st_ms + 400))
+                txt = " ".join(str(w.get("text") or w.get("word") or "").strip() for w in grp).strip()
+                if txt:
+                    ass_lines.append(f"Dialogue: 0,{_ass_ts(st_ms)},{_ass_ts(en_ms)},Default,,0,0,0,,{txt}")
+            with open(ass_path, "w", encoding="utf-8") as af:
+                af.write("\n".join(ass_lines))
+        except Exception as exc:
+            print(f"[2D-LongForm] ASS subtitle build skipped ({exc})", flush=True)
+            ass_path = None
+
     stitch_scenes_with_xfade(
         scene_mp4s=scene_mp4s,
         durations=durations,
         master_audio_wav=final_audio,
         out_mp4=output_mp4,
         fade_sec=fade_sec,
+        ass_subtitle_path=ass_path,
+    )
+    print(
+        f"[AudioAudit] final_audio={_probe_audio_duration(final_audio):.2f}s "
+        f"video_full={sum(durations):.2f}s final_mp4={_probe_audio_duration(output_mp4):.2f}s",
+        flush=True,
     )
 
     out_dir = os.path.dirname(os.path.abspath(output_mp4))
@@ -1995,3 +2034,87 @@ def render_2d_animation_video(
         "srt_path": srt_path if srt_content else "",
         "srt_content": srt_content,
     }
+
+
+def render_outro_only_mp4(
+    *,
+    theme: dict[str, Any],
+    canvas_w: int,
+    canvas_h: int,
+    work_dir: str,
+    output_mp4: str,
+    brand_kit: dict[str, Any] | None = None,
+    outro_narration: str | None = None,
+    language: str = "mr-IN",
+    tts_provider: str | None = None,
+    voice_gender: str | None = None,
+    tts_model: str | None = None,
+    tts_speaker: str | None = None,
+    brand_pronunciation: str = "",
+) -> dict[str, Any]:
+    """Render a standalone branded Outro MP4 with unified-voice narration + tail silence."""
+    os.makedirs(work_dir, exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(output_mp4)), exist_ok=True)
+    lang_low = str(language or "mr-IN").strip().lower()
+    bk = brand_kit if isinstance(brand_kit, dict) else {}
+    default_cta = (
+        "Follow and subscribe for more updates!"
+        if lang_low.startswith("en")
+        else ("अशाच माहितीपूर्ण व्हिडिओंसाठी चॅनलला फॉलो आणि सबस्क्राईब करा!" if lang_low.startswith("mr") else "ऐसे ही जानकारीपूर्ण वीडियो के लिए चैनल को फॉलो और सब्सक्राइब करें!")
+    )
+    outro_text = str(outro_narration or bk.get("outro_tagline") or bk.get("outro_cta") or default_cta).strip()
+    outro_wav = os.path.join(work_dir, "outro_only.wav")
+    try:
+        from tts_sarvam import synthesize_marathi_tts
+        synthesize_marathi_tts(
+            text=outro_text,
+            output_path=outro_wav,
+            lang_code=language or "mr-IN",
+            label="outro_only",
+            tts_model=tts_model,
+            speaker=tts_speaker,
+            tts_provider=tts_provider,
+            voice_gender=voice_gender,
+            brand_name=str(bk.get("brand_name") or ""),
+            brand_pronunciation=brand_pronunciation,
+        )
+    except Exception:
+        pass
+    aud_dur = _probe_audio_duration(outro_wav) if os.path.isfile(outro_wav) else 0.0
+    outro_dur = max(2.8, round(aud_dur + 0.90, 2))
+    outro_html = build_outro_html(
+        theme=theme,
+        width=canvas_w,
+        height=canvas_h,
+        duration=outro_dur,
+        brand_kit=bk,
+        language=language or "mr-IN",
+    )
+    raw_vid = os.path.join(work_dir, "outro_only_vid.mp4")
+    with Playwright2DSession(canvas_w, canvas_h) as sess:
+        sess.render_longform_keyframes_mp4(
+            outro_html,
+            duration=outro_dur,
+            keyframe_times=[0.05, max(0.4, round(outro_dur * 0.6, 2))],
+            out_mp4=raw_vid,
+        )
+    if os.path.isfile(outro_wav) and aud_dur > 0.1:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", raw_vid, "-i", outro_wav,
+                "-af", "apad=pad_dur=0.65",
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
+                "-t", f"{outro_dur:.2f}", "-movflags", "+faststart", output_mp4,
+            ],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    else:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", raw_vid, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-t", f"{outro_dur:.2f}",
+                "-movflags", "+faststart", output_mp4,
+            ],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    return {"output_mp4": output_mp4, "duration_sec": outro_dur}

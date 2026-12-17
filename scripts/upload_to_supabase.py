@@ -56,18 +56,29 @@ def build_unique_object_key(
 
 
 def compress_video_for_upload(input_path: str, reason: str = "size > 45 MB") -> str:
-    """Re-encode video (~8.5 MB target) to stay comfortably below Supabase's upload limit."""
+    """Re-encode video (~38 MB max target for long-form, ~8.5 MB for shorts) to fit Supabase upload."""
     fd, temp_path = tempfile.mkstemp(suffix=".mp4", prefix="compressed_")
     os.close(fd)
     before_mb = os.path.getsize(input_path) / (1024 * 1024)
+    dur_sec = 60.0
+    try:
+        out_d = subprocess.check_output(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", input_path],
+            stderr=subprocess.DEVNULL,
+        ).decode("utf-8").strip()
+        if out_d:
+            dur_sec = max(1.0, float(out_d))
+    except Exception:
+        pass
+    target_v_kbps = max(280, min(1200, int((38 * 8192) / dur_sec - 64)))
     cmd = [
         "ffmpeg",
         "-i", input_path,
         "-c:v", "libx264",
         "-preset", "fast",
         "-crf", "28",
-        "-maxrate", "900k",
-        "-bufsize", "1800k",
+        "-maxrate", f"{target_v_kbps}k",
+        "-bufsize", f"{target_v_kbps * 2}k",
         "-pix_fmt", "yuv420p",
         "-c:a", "aac",
         "-b:a", "64k",
@@ -75,7 +86,7 @@ def compress_video_for_upload(input_path: str, reason: str = "size > 45 MB") -> 
         "-y",
         temp_path,
     ]
-    print(f"Compressing {input_path} ({before_mb:.2f} MB, reason={reason}) -> {temp_path}...", flush=True)
+    print(f"Compressing {input_path} ({before_mb:.2f} MB, dur={dur_sec:.1f}s, maxrate={target_v_kbps}k, reason={reason}) -> {temp_path}...", flush=True)
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     after_mb = os.path.getsize(temp_path) / (1024 * 1024)
     print(f"Compressed file size: {before_mb:.2f} MB -> {after_mb:.2f} MB", flush=True)
@@ -92,7 +103,7 @@ def _upload_via_signed_url(
     webhook_secret: str,
     job_token: str = "",
 ) -> str:
-    """Request signedUploadUrl from Next.js and stream file via HTTP PUT with retries."""
+    """Request signedUploadUrl from Next.js and stream file via HTTP PUT (R2 or Supabase)."""
     import time as _time
 
     sign_endpoint = f"{nextjs_url.rstrip('/')}/api/video/signed-upload-url"
@@ -115,24 +126,53 @@ def _upload_via_signed_url(
     data = resp.json()
     signed_url = str(data.get("signedUploadUrl") or data.get("signedUrl") or data.get("uploadUrl") or "").strip()
     public_url = str(data.get("publicUrl") or "").strip()
+    provider = str(data.get("provider") or "supabase").strip().lower()
+    raw_max_bytes = data.get("maxUploadBytes")
+    try:
+        max_upload_bytes = int(raw_max_bytes) if raw_max_bytes is not None else MAX_UPLOAD_BYTES
+    except (TypeError, ValueError):
+        max_upload_bytes = MAX_UPLOAD_BYTES
     if not signed_url or not public_url:
         raise RuntimeError("signed-upload-url response missing signedUploadUrl or publicUrl")
 
     safe_target = signed_url.split("?", 1)[0]
-    put_headers = {"Content-Type": content_type, "x-upsert": "true"}
+    is_r2 = provider == "r2"
+    # R2 S3 SigV4 presigned URLs sign Content-Type only; extra headers like x-upsert can break signature.
+    put_headers = {"Content-Type": content_type} if is_r2 else {"Content-Type": content_type, "x-upsert": "true"}
+    put_timeout = 300 if is_r2 else 180
+
     last_exc: Exception | None = None
     active_path = upload_path
+    temp_precompressed: str | None = None
     compressed_413: str | None = None
     try:
+        file_size = os.path.getsize(active_path)
+        if active_path.lower().endswith(".mp4") and file_size > max_upload_bytes:
+            temp_precompressed = compress_video_for_upload(
+                active_path,
+                reason=f"size > {max_upload_bytes / (1024 * 1024):.1f} MB ({provider})",
+            )
+            active_path = temp_precompressed
+
         for attempt in range(1, 4):
             try:
-                print(f"Uploading {active_path} via signed PUT (attempt {attempt}/3) -> {safe_target}", flush=True)
+                cur_size = os.path.getsize(active_path)
+                req_headers = {**put_headers, "Content-Length": str(cur_size)}
+                print(
+                    f"Uploading {active_path} ({cur_size / (1024 * 1024):.2f} MB) via {provider.upper()} signed PUT (attempt {attempt}/3) -> {safe_target}",
+                    flush=True,
+                )
                 with open(active_path, "rb") as f:
-                    put_resp = requests.put(signed_url, data=f, headers=put_headers, timeout=180)
+                    put_resp = requests.put(signed_url, data=f, headers=req_headers, timeout=put_timeout)
                 if put_resp.status_code in (200, 201, 204):
-                    print(f"Signed-URL upload successful -> {public_url}", flush=True)
+                    print(f"Signed-URL ({provider}) upload successful -> {public_url}", flush=True)
                     return public_url
-                if (put_resp.status_code == 413 or "EntityTooLarge" in put_resp.text) and compressed_413 is None and active_path.lower().endswith(".mp4"):
+                if (
+                    not is_r2
+                    and (put_resp.status_code == 413 or "EntityTooLarge" in put_resp.text)
+                    and compressed_413 is None
+                    and active_path.lower().endswith(".mp4")
+                ):
                     compressed_413 = compress_video_for_upload(active_path, reason="HTTP 413 EntityTooLarge")
                     active_path = compressed_413
                     continue
@@ -146,11 +186,12 @@ def _upload_via_signed_url(
                 _time.sleep(2 * attempt)
         raise RuntimeError(f"Signed PUT exhausted retries: {last_exc}")
     finally:
-        if compressed_413 and os.path.exists(compressed_413):
-            try:
-                os.remove(compressed_413)
-            except OSError:
-                pass
+        for tmp_p in (temp_precompressed, compressed_413):
+            if tmp_p and os.path.exists(tmp_p):
+                try:
+                    os.remove(tmp_p)
+                except OSError:
+                    pass
 
 
 def upload_single_file(
@@ -165,7 +206,7 @@ def upload_single_file(
     tenant_id: str = "default",
     job_token: str = "",
 ) -> str:
-    """Upload one asset via Next.js signed-upload-url (primary) or SUPABASE_SERVICE_KEY (local fallback)."""
+    """Upload one asset via Next.js signed-upload-url (R2/Supabase) or SUPABASE_SERVICE_KEY (local fallback)."""
     if not os.path.exists(file_path):
         raise FileNotFoundError(f"File not found at {file_path}")
 
@@ -176,9 +217,6 @@ def upload_single_file(
     is_video = file_path.lower().endswith(".mp4")
     upload_path = file_path
     temp_compressed: str | None = None
-    if is_video and file_size > MAX_UPLOAD_BYTES:
-        temp_compressed = compress_video_for_upload(file_path)
-        upload_path = temp_compressed
 
     file_name = remote_name or os.path.basename(file_path)
     resolved_key = (object_key or f"{job_id}/{file_name}").lstrip("/")
@@ -200,6 +238,10 @@ def upload_single_file(
                 webhook_secret=webhook_secret,
                 job_token=job_token,
             )
+
+        if is_video and file_size > MAX_UPLOAD_BYTES:
+            temp_compressed = compress_video_for_upload(file_path)
+            upload_path = temp_compressed
 
         if not supabase_url or not supabase_key:
             raise RuntimeError("NEXTJS_APP_URL and SUPABASE_SERVICE_KEY/ROLE_KEY are both missing.")

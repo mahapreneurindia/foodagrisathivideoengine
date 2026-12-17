@@ -115,6 +115,18 @@ def select_hero_svg_type(shot: dict[str, Any], scene_index: int = 0, total_scene
         ]
     ).lower()
 
+    explicit_vtype = str(shot.get("visual_type") or "").strip().lower()
+    if explicit_vtype in (
+        "hook_alert", "pill_grid", "doc_checklist", "documents_checklist",
+        "timeline_bar", "timeline_steps", "cta_share_card", "stat_spotlight",
+        "comparison_split", "bar_chart",
+    ):
+        if explicit_vtype == "doc_checklist":
+            return "documents_checklist"
+        if explicit_vtype == "timeline_bar":
+            return "timeline_steps"
+        return explicit_vtype
+
     has_pros_cons = bool(
         isinstance(shot.get("pros"), list) and shot.get("pros")
         and isinstance(shot.get("cons"), list) and shot.get("cons")
@@ -123,37 +135,21 @@ def select_hero_svg_type(shot: dict[str, Any], scene_index: int = 0, total_scene
         and shot["comparison"].get("left_points")
         and shot["comparison"].get("right_points")
     )
-    if has_pros_cons or any(k in blob for k in ("पूर्वी", "आता", "तुलना", " vs ")):
-        if has_pros_cons:
-            return "comparison_split"
-        return "timeline_steps"
+    if has_pros_cons:
+        return "comparison_split"
     if isinstance(shot.get("chart_data"), dict) or isinstance(shot.get("chart_bars"), list):
         return "bar_chart"
-    if any(k in blob for k in ("कागदपत्र", "दस्तऐवज", "आधार", "पॅन", "aadhaar", "pan", "dpr", "project report", "document", "प्रकल्प अहवाल")):
-        return "documents_checklist"
-    if any(k in blob for k in ("पोर्टल", "ऑनलाइन", "अर्ज", "portal", "online", "website", "apply", "नोंदणी")):
-        return "portal_apply"
-    if any(k in blob for k in ("18+", "१८", "वय", "age", "पात्रता", "eligib", "मर्यादा")):
-        return "eligibility_age"
-    if any(k in blob for k in ("७वी", "१०वी", "१२वी", "7th", "10th", "12th", "शिक्षण", "इयत्ता", "पदवी", "पास", "education", "graduate")):
-        return "education"
-    if any(k in blob for k in ("महाराष्ट्र", "रहिवासी", "domicile", "नागरिक", "जिल्हा", "maharashtra", "resident")):
-        return "domicile_maharashtra"
-    if any(k in blob for k in ("पुरवठा", "साखळी", "supply", "ग्राहक", "बाजार", "मार्केट", "विक्री", "प्रक्रिया", "टप्पे", "step", "process")):
-        return "timeline_steps"
-    if re.search(r"(?:₹|\$|%|\b(?:rs\.?|inr|cr|crore|lakh|lakhs|subsidy|fee|fees|loan|margin|rupee|rupees)\b|लाख|कोटी|अनुदान|कर्ज|सबसिडी|व्याज|रक्कम)", blob, re.IGNORECASE):
-        return "donut_chart"
-    if any(k in blob for k in ("शेती", "दूध", "डेअरी", "कुक्कुट", "बकरी", "मत्स्य", "पीक", "कृषि", "farm", "dairy", "agri")):
-        return "agriculture_dairy"
     if shot_type == "cta_endcard":
-        return "cta_outro"
-    if scene_index == 0 and not isinstance(shot.get("chart_data"), dict) and not isinstance(shot.get("chart_bars"), list):
+        return "cta_share_card"
+    if scene_index == 0:
         return "hook_alert"
-    if re.search(r"(?:\d+(?:\.\d+)?\s*(?:%|percent|lakh|crore|cr|million|thousand)|\b(?:19|20)\d{2}\b|₹|\$|\b(?:rs\.?|inr)\b)", blob, re.IGNORECASE):
+    raw_stat = str(shot.get("highlight_stat") or shot.get("stat") or "").strip()
+    if raw_stat and len(raw_stat) <= 6 and re.search(r"\d", raw_stat):
         return "stat_spotlight"
-    if len(shot.get("bullets") or shot.get("points") or []) >= 2:
-        return "documents_checklist"
-    return "hook_alert"
+    if total_scenes >= 3 and scene_index == total_scenes - 1:
+        return "cta_share_card"
+    rot_pool = ("pill_grid", "documents_checklist", "timeline_steps")
+    return rot_pool[(scene_index - 1) % len(rot_pool)]
 
 
 _ABBR_DOT_RE = re.compile(
@@ -485,10 +481,41 @@ def _hero_svg_markup(svg_type: str, accent: str, stat_txt: str, shot: dict[str, 
           <circle cx="210" cy="166" r="8" fill="#0F172A"/>
         </svg>"""
 
-    # Hook alert & stat_spotlight glassmorphism motion-graphics modules (zero empty kicker circles)
-    if svg_type == "hook_alert":
+    # Hook alert, pill_grid, cta_share_card, and stat_spotlight (<=6 chars only)
+    if svg_type == "pill_grid":
+        raw_tags = shot_d.get("tags") or shot_d.get("bullets") or shot_d.get("points") or []
+        pills_txt: list[str] = []
+        for item_t in list(raw_tags):
+            for part in re.split(r"[,/|]+", str(item_t)):
+                w_p = " ".join(part.strip().split()[:3])
+                if w_p:
+                    pills_txt.append(w_p[:20])
+        if not pills_txt:
+            t_words = [w for w in str(shot_d.get("title") or shot_d.get("scene_title") or "").split() if w]
+            pills_txt = [" ".join(t_words[i : i + 2]) for i in range(0, min(6, len(t_words)), 2)] or ["Key Topic"]
+        pills_html = "".join(
+            f'<div class="tag-pill" id="tag-pill-{pi}" data-enter="{0.05 + pi * 0.14:.2f}">'
+            f'<span class="tag-dot"></span><span>{html.escape(transliterate_marathi_text(pt))}</span></div>'
+            for pi, pt in enumerate(pills_txt[:4])
+        )
+        return f'<div class="glass-hero pill-grid-card" id="glass-hero" data-kind="pill_grid">{pills_html}</div>'
+
+    if svg_type == "cta_share_card":
+        cta_head = html.escape(transliterate_marathi_text(str(shot_d.get("title") or shot_d.get("scene_title") or ("Save & Share" if lang == "en" else "सेव्ह आणि शेअर करा"))[:40]))
+        save_lbl = "Bookmark" if lang == "en" else ("सेव करें" if lang == "hi" else "सेव्ह करा")
+        share_lbl = "Share" if lang == "en" else ("शेयर करें" if lang == "hi" else "शेअर करा")
+        return f"""
+        <div class="glass-hero cta-share-card" id="glass-hero" data-kind="cta_share_card">
+          <div class="cta-share-title">{cta_head}</div>
+          <div class="cta-btn-row">
+            <div class="cta-action-btn cta-btn-primary" id="cta-save-btn">🔖 {save_lbl}</div>
+            <div class="cta-action-btn cta-btn-secondary">↗ {share_lbl}</div>
+          </div>
+        </div>"""
+
+    if svg_type == "hook_alert" or (svg_type == "stat_spotlight" and len(stat_txt.strip()) > 6):
         kicker_lbl = html.escape(stat_short or ("ALERT" if lang == "en" else ("अपडेट" if lang == "hi" else "महत्त्वाचे")))
-        hook_title = html.escape(transliterate_marathi_text(str(shot_d.get("title") or shot_d.get("scene_title") or "")[:48]))
+        hook_title = html.escape(transliterate_marathi_text(str(shot_d.get("title") or shot_d.get("scene_title") or "")[:54]))
         return f"""
         <div class="glass-hero hook-card" id="glass-hero" data-kind="hook_alert">
           <div class="hook-live-row">
@@ -499,17 +526,18 @@ def _hero_svg_markup(svg_type: str, accent: str, stat_txt: str, shot: dict[str, 
           <div class="hook-bar-track"><div class="hook-bar-fill" id="hook-bar-fill"></div></div>
         </div>"""
 
-    # Stat spotlight: animated count-up metric ring + distinct contextual sub-label
-    ring_lbl = stat_short or f"#{shot_d.get('index', 0) + 1:02d}"
+    # Stat spotlight: strictly for short numeric stats (<= 6 chars) with overflow: visible
+    ring_lbl = html.escape((stat_txt.strip() or f"#{shot_d.get('index', 0) + 1:02d}")[:6])
+    ring_fs = 42 if len(ring_lbl) <= 4 else 32
     sub_lbl = html.escape(transliterate_marathi_text(str(shot_d.get("title") or shot_d.get("scene_title") or "")[:36]))
     return f"""
     <div class="glass-hero stat-card" id="glass-hero" data-kind="stat_spotlight">
-      <svg viewBox="0 0 220 220" class="stat-ring-svg">
+      <svg viewBox="0 0 220 220" class="stat-ring-svg" style="overflow: visible;">
         <circle cx="110" cy="110" r="88" fill="rgba(15,23,42,0.72)" stroke="rgba(255,255,255,0.14)" stroke-width="14"/>
         <circle id="svg-donut" cx="110" cy="110" r="88" fill="none" stroke="{accent}" stroke-width="14"
                 stroke-linecap="round" stroke-dasharray="552.9" stroke-dashoffset="552.9"
                 data-circumference="552.9" data-pct="78" transform="rotate(-90 110 110)"/>
-        <text x="110" y="122" text-anchor="middle" fill="#FFFFFF" font-size="38" font-weight="900">{ring_lbl}</text>
+        <text x="110" y="122" text-anchor="middle" fill="#FFFFFF" font-size="{ring_fs}" font-weight="900">{ring_lbl}</text>
       </svg>
       <div class="stat-sub">{sub_lbl}</div>
     </div>"""
@@ -637,6 +665,13 @@ html, body {{
   font-size: 28px; font-weight: 800;
 }}
 .outro-tag {{ font-size: 34px; font-weight: 600; color: #E2E8F0; line-height: 1.38; }}
+.citation-pill {{
+  position: absolute; right: 56px; bottom: 26px; z-index: 35;
+  padding: 6px 16px; border-radius: 999px;
+  background: rgba(15, 23, 42, 0.84); border: 1px solid rgba(255,255,255,0.22);
+  color: #CBD5E1; font-size: 16px; font-weight: 600;
+  max-width: 620px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}}
 .progress-track {{ position: absolute; left: 0; right: 0; bottom: 0; height: 10px; background: rgba(255,255,255,0.14); }}
 .progress-fill {{ height: 100%; width: 100%; background: var(--brand-accent); }}
 </style>
@@ -837,18 +872,54 @@ def build_scene_html(
         pill_mono = html.escape((header_txt or "U")[0].upper())
         pill_logo_html = f'<span class="pill-mono">{pill_mono}</span>'
     step_counter_txt = f"{scene_index + 1:02d} / {max(1, total_scenes):02d}"
-    if is_portrait:
-        watermark_html = f'<div class="corner-wm step-badge">{html.escape(step_counter_txt)}</div>'
+    ch_title_short = str(shot.get("chapter_title") or "").strip()[:26]
+    if not is_portrait and ch_title_short:
+        step_counter_txt = f"{ch_title_short} · {step_counter_txt}"
+    watermark_html = f'<div class="corner-wm step-badge">{html.escape(step_counter_txt)}</div>'
+
+    raw_cite_lbl = str(shot.get("citation_label") or "").strip()
+    if not raw_cite_lbl and isinstance(shot.get("citations"), list) and shot["citations"]:
+        c0 = shot["citations"][0]
+        if isinstance(c0, dict):
+            c_parts = [str(c0.get("source_title") or c0.get("title") or "").strip()]
+            if c0.get("page_number"):
+                c_parts.append(f"p. {c0['page_number']}")
+            if c0.get("section_ref"):
+                c_parts.append(str(c0["section_ref"]).strip())
+            raw_cite_lbl = " · ".join(p for p in c_parts if p)
+        elif isinstance(c0, str):
+            raw_cite_lbl = c0.strip()
+    citation_html = (
+        f'<div class="citation-pill" id="citation-pill">{html.escape(raw_cite_lbl[:72])}</div>'
+        if raw_cite_lbl
+        else ""
+    )
 
     raw_bullets = shot.get("bullets") or shot.get("points") or []
     if not raw_bullets and shot.get("narration"):
         sents = _split_sentences_abbr_safe(str(shot["narration"]))
+        # Drop 1-2 word filler interjections (e.g. "Heads up!", "Wait!", "Listen up!")
+        sents = [
+            s for s in sents
+            if not (len(s.split()) <= 2 and s.rstrip("!.? ").lower() in (
+                "heads up", "listen up", "wait", "note", "important", "breaking", "attention", "stop", "look"
+            ))
+        ]
         if len(sents) < 2 and len(sents) == 1 and len(sents[0]) > 60:
             clauses = [c.strip(" ,;-") for c in re.split(r",\s+|;\s+|\s+—\s+", sents[0]) if c.strip(" ,;-")]
             if len(clauses) >= 2:
                 sents = clauses
         raw_bullets = sents[:3]
-    bullets = [_loc(str(b).strip()) for b in raw_bullets if str(b).strip()][:3]
+    bullets = []
+    for b in raw_bullets:
+        b_clean = _loc(str(b).strip())
+        if not b_clean:
+            continue
+        b_words = b_clean.split()
+        if len(b_words) > 12:
+            b_clean = " ".join(b_words[:12]).rstrip(",;:") + "..."
+        bullets.append(b_clean)
+    bullets = bullets[:3]
 
     if website_snapshot and os.path.isfile(str(website_snapshot.get("image_path") or "")):
         base_visual_markup = _website_mockup_markup(website_snapshot, is_portrait=is_portrait)
@@ -972,13 +1043,15 @@ def build_scene_html(
         """
     else:
         stage_layout_css = """
-        .stage { flex-direction: row; align-items: center; padding: 92px 68px 160px 68px; gap: 44px; }
-        .hero-box { width: 45%; height: 540px; }
-        .card-box { width: 55%; min-height: 540px; padding: 40px 44px; }
-        .headline { font-size: 40px; line-height: 1.24; }
-        .bullet-item { font-size: 25px; line-height: 1.35; }
-        .caption-wrap { bottom: 38px; left: 0; right: 0; }
-        .caption-pill { width: 88%; max-width: 1480px; font-size: 38px; padding: 16px 32px; }
+        .stage { flex-direction: row; align-items: center; padding: 108px 72px 156px 72px; gap: 48px; }
+        .hero-box { width: 46%; height: 560px; background: transparent !important; border: none !important; box-shadow: none !important; border-radius: 0 !important; }
+        .card-box { width: 54%; min-height: 460px; padding: 16px 12px; background: transparent !important; border: none !important; box-shadow: none !important; border-radius: 0 !important; justify-content: center; gap: 22px; }
+        .headline { font-size: 44px; line-height: 1.22; }
+        .bullet-item { font-size: 27px; line-height: 1.38; }
+        .caption-wrap { bottom: 48px; left: 72px; right: 72px; }
+        .caption-pill { width: 100%; max-width: 1520px; font-size: 40px; font-weight: 800; padding: 8px 14px; background: transparent !important; border: none !important; box-shadow: none !important; text-shadow: 0 3px 16px rgba(0,0,0,0.96), 0 1px 4px rgba(0,0,0,0.98); }
+        .top-pill { top: 32px; left: 72px; background: rgba(15, 23, 42, 0.78); border: 1.5px solid var(--brand-accent); font-size: 22px; padding: 8px 20px; }
+        .corner-wm { top: 32px; right: 72px; }
         """
 
     return f"""<!DOCTYPE html>
@@ -1113,6 +1186,21 @@ html, body {{
 .stat-card {{ align-items: center; text-align: center; padding: 20px 28px; }}
 .stat-ring-svg {{ width: 210px; height: 210px; }}
 .stat-sub {{ font-size: 22px; font-weight: 700; color: #E2E8F0; line-height: 1.3; }}
+.pill-grid-card {{ flex-direction: row; flex-wrap: wrap; justify-content: center; gap: 14px; padding: 26px 22px; }}
+.tag-pill {{
+  display: inline-flex; align-items: center; gap: 10px;
+  padding: 12px 20px; border-radius: 16px;
+  background: rgba(255,255,255,0.08); border: 1.5px solid var(--brand-accent);
+  color: #FFFFFF; font-size: 22px; font-weight: 800;
+  box-shadow: 0 8px 20px rgba(0,0,0,0.28);
+}}
+.tag-dot {{ width: 10px; height: 10px; border-radius: 99px; background: var(--brand-accent); flex-shrink: 0; }}
+.cta-share-card {{ align-items: center; text-align: center; gap: 22px; padding: 30px 26px; }}
+.cta-share-title {{ font-size: 28px; font-weight: 800; color: #FFFFFF; line-height: 1.28; }}
+.cta-btn-row {{ display: flex; gap: 16px; justify-content: center; flex-wrap: wrap; }}
+.cta-action-btn {{ padding: 12px 24px; border-radius: 14px; font-size: 22px; font-weight: 800; }}
+.cta-btn-primary {{ background: var(--brand-accent); color: #0F172A; box-shadow: 0 10px 24px rgba(0,0,0,0.35); }}
+.cta-btn-secondary {{ background: rgba(255,255,255,0.12); color: #FFFFFF; border: 1.5px solid rgba(255,255,255,0.28); }}
 .device-frame {{
   width: 100%; height: 100%; display: flex; flex-direction: column;
   background: #0B1220; border-radius: 22px; overflow: hidden;
@@ -1215,6 +1303,13 @@ html, body {{
   transform: scale(1.08);
   box-shadow: 0 6px 18px rgba(0,0,0,0.38);
 }}
+.citation-pill {{
+  position: absolute; right: 56px; bottom: 26px; z-index: 35;
+  padding: 6px 16px; border-radius: 999px;
+  background: rgba(15, 23, 42, 0.84); border: 1px solid rgba(255,255,255,0.22);
+  color: #CBD5E1; font-size: 16px; font-weight: 600;
+  max-width: 620px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}}
 .progress-track {{
   position: absolute; left: 0; right: 0; bottom: 0; height: 10px;
   background: rgba(255,255,255,0.14); z-index: 40;
@@ -1248,6 +1343,7 @@ html, body {{
     </div>
   </div>
   <div class="caption-wrap"><div class="caption-pill" id="caption-pill"></div></div>
+  {citation_html}
   <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
   <div class="loop-bridge" id="loop-bridge"></div>
 
@@ -1276,18 +1372,18 @@ function setAnim(el, t, start, dur, dx=0, dy=24, scaleFrom=1.0) {{
 function setAnimChoreo(el, t, start, dur) {{
   if (!el) return;
   const p = easeOut((t - start) / Math.max(0.08, dur));
-  el.style.opacity = p.toFixed(3);
+  el.style.opacity = (0.35 + 0.65 * p).toFixed(3);
   if (CHOREO === 'zoom_pop') {{
-    const s = 0.88 + 0.12 * p;
+    const s = 0.94 + 0.06 * p;
     el.style.transform = `scale(${{s.toFixed(4)}})`;
   }} else if (CHOREO === 'lateral_reveal') {{
-    el.style.transform = `translateX(${{((1 - p) * 36).toFixed(1)}}px)`;
+    el.style.transform = `translateX(${{((1 - p) * 18).toFixed(1)}}px)`;
   }} else if (CHOREO === 'card_tilt_in') {{
-    const rx = (1 - p) * 6.0;
-    const ty = (1 - p) * 20.0;
+    const rx = (1 - p) * 4.0;
+    const ty = (1 - p) * 10.0;
     el.style.transform = `perspective(900px) rotateX(${{rx.toFixed(2)}}deg) translateY(${{ty.toFixed(1)}}px)`;
   }} else {{
-    el.style.transform = `translateY(${{((1 - p) * 32).toFixed(1)}}px)`;
+    el.style.transform = `translateY(${{((1 - p) * 10).toFixed(1)}}px)`;
   }}
 }}
 
@@ -1302,12 +1398,15 @@ window.__setTime = function(t) {{
   const dg = document.getElementById('dot-grid');
   if (dg) dg.style.backgroundPosition = `${{(t * 14).toFixed(1)}}px ${{(t * 9).toFixed(1)}}px`;
 
-  setAnim(document.getElementById('top-pill'), t, 0.0, 0.30, -20, 0);
-  setAnim(document.getElementById('speaker-badge'), t, 0.08, 0.32, 0, -14, 0.92);
-  setAnimChoreo(document.getElementById('hero-box'), t, 0.04, 0.42);
-  setAnimChoreo(document.getElementById('card-box'), t, 0.10, 0.42);
-  setAnim(document.getElementById('headline'), t, 0.15, 0.35, 0, 18);
-  setAnim(document.getElementById('stat-badge'), t, 0.30, 0.32, 0, 14, 0.90);
+  // Persistent header bar stays opacity: 1 from Frame 0 (zero blink on scene cuts)
+  setAnimChoreo(document.getElementById('hero-box'), t, 0.0, 0.22);
+  setAnimChoreo(document.getElementById('card-box'), t, 0.0, 0.22);
+  document.querySelectorAll('.tag-pill').forEach((tp) => {{
+    const ent = parseFloat(tp.getAttribute('data-enter') || '0.05');
+    setAnim(tp, t, ent, 0.24, 0, 12, 0.94);
+  }});
+  const ctaBtn = document.getElementById('cta-save-btn');
+  if (ctaBtn) ctaBtn.style.transform = `scale(${{(1.0 + 0.04 * Math.abs(Math.sin(t * 2.8))).toFixed(3)}})`;
 
   const bulletEls = Array.from(document.querySelectorAll('.bullet-item'));
   let activeBulletIdx = -1;
@@ -1615,3 +1714,85 @@ class Playwright2DSession:
                 page.close()
             except Exception:
                 pass
+
+    def render_longform_keyframes_mp4(
+        self,
+        html_content: str,
+        duration: float,
+        keyframe_times: list[float],
+        out_mp4: str,
+        fps: int = 30,
+    ) -> str:
+        """Fast long-form 16:9 renderer: capture 3-5 progressive keyframe PNGs and animate via FFmpeg."""
+        assert self._browser is not None
+        dur = max(1.5, float(duration))
+        times = sorted({round(max(0.0, min(dur - 0.05, float(t))), 3) for t in (keyframe_times or [0.05])})
+        if not times:
+            times = [0.05]
+        times = times[:5]
+
+        kf_dir = os.path.dirname(os.path.abspath(out_mp4))
+        os.makedirs(kf_dir, exist_ok=True)
+        stem = Path(out_mp4).stem
+        png_paths: list[str] = []
+
+        page = self._browser.new_page(viewport={"width": self.width, "height": self.height})
+        try:
+            page.set_content(html_content, wait_until="load")
+            page.evaluate("document.fonts ? document.fonts.ready : Promise.resolve()")
+            for ki, kt in enumerate(times):
+                page.evaluate(f"window.__setTime({kt:.4f})")
+                png_p = os.path.join(kf_dir, f"{stem}_kf_{ki:02d}.png")
+                page.screenshot(path=png_p, type="png")
+                png_paths.append(png_p)
+        finally:
+            try:
+                page.close()
+            except Exception:
+                pass
+
+        n_kf = len(png_paths)
+        seg_durs: list[float] = []
+        for ki in range(n_kf):
+            if ki < n_kf - 1:
+                sd = max(0.8, times[ki + 1] - times[ki])
+            else:
+                sd = max(0.8, dur - sum(seg_durs))
+            seg_durs.append(sd)
+        # Scale segment durations so total equals exact scene dur (accounting for 0.25s xfade overlaps)
+        fade_s = 0.25 if n_kf > 1 else 0.0
+        target_sum = dur + max(0, n_kf - 1) * fade_s
+        scale_f = target_sum / max(0.1, sum(seg_durs))
+        seg_durs = [max(0.6, round(sd * scale_f, 3)) for sd in seg_durs]
+
+        cmd = ["ffmpeg", "-y"]
+        for p, sd in zip(png_paths, seg_durs):
+            cmd.extend(["-loop", "1", "-t", f"{sd:.3f}", "-i", p])
+
+        filters: list[str] = []
+        for ki in range(n_kf):
+            filters.append(f"[{ki}:v]fps={fps},format=yuv420p[v{ki}]")
+        if n_kf == 1:
+            out_lbl = "v0"
+        else:
+            prev = "v0"
+            offset = max(0.2, seg_durs[0] - fade_s)
+            for ki in range(1, n_kf):
+                lbl = "vout" if ki == n_kf - 1 else f"vx{ki}"
+                filters.append(f"[{prev}][v{ki}]xfade=transition=fade:duration={fade_s:.2f}:offset={offset:.3f}[{lbl}]")
+                prev = lbl
+                if ki < n_kf - 1:
+                    offset += max(0.2, seg_durs[ki] - fade_s)
+            out_lbl = prev
+
+        cmd.extend([
+            "-filter_complex", ";".join(filters),
+            "-map", f"[{out_lbl}]",
+            "-t", f"{dur:.3f}",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an", out_mp4,
+        ])
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0 or not os.path.isfile(out_mp4) or os.path.getsize(out_mp4) <= 0:
+            raise RuntimeError(f"Long-form keyframe FFmpeg failed: {(proc.stderr or '')[-500:]}")
+        return out_mp4

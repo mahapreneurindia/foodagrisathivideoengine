@@ -606,7 +606,8 @@ def normalize_chapter(
     series_title = ch.get("series_title")
     brand_theme = ch.get("brand_theme")
 
-    return {
+    out = {
+        **ch,
         "scene": scene,
         "marathi_narration": narration,
         "wiki_image_search": wiki,
@@ -620,6 +621,11 @@ def normalize_chapter(
         "series_title": str(series_title).strip() if series_title else None,
         "brand_theme": str(brand_theme).strip() if brand_theme else None,
     }
+    if ch.get("checklist") and not out.get("checklist_items"):
+        out["checklist_items"] = ch.get("checklist")
+    if ch.get("hero_stat") and not out.get("highlight_stat"):
+        out["highlight_stat"] = str(ch.get("hero_stat")).strip()
+    return out
 
 
 def expand_nested_chapters(raw_chapters: list[dict]) -> list[dict]:
@@ -1751,6 +1757,8 @@ def main() -> None:
     parser.add_argument("--pacing-preset", default=None)
     parser.add_argument("--stitch-mode", default=None)
     parser.add_argument("--chapter-manifest-json", default=None)
+    parser.add_argument("--chapter-index", type=int, default=None)
+    parser.add_argument("--outro-only", action="store_true")
     args = parser.parse_args()
 
     os.makedirs(WORK_DIR, exist_ok=True)
@@ -1758,6 +1766,8 @@ def main() -> None:
     with open(args.payload, "r", encoding="utf-8") as f:
         loaded_payload = json.load(f)
     payload = loaded_payload if isinstance(loaded_payload, dict) else {}
+    from engine.job_config import hydrate_payload_from_job_config
+    payload = hydrate_payload_from_job_config(payload)
     pdata = payload.get("client_payload") if isinstance(payload.get("client_payload"), dict) else payload
 
     stitch_mode = str(
@@ -1854,6 +1864,12 @@ def main() -> None:
     print(f"Top-level payload keys: {list(payload.keys())}")
 
     data, script_data, chapters, video_title = extract_chapters(payload)
+    if args.chapter_index is not None:
+        if args.chapter_index < 0 or args.chapter_index >= len(chapters):
+            raise ValueError(f"--chapter-index {args.chapter_index} out of range for {len(chapters)} chapters")
+        ch_sel = dict(chapters[args.chapter_index])
+        ch_sel.setdefault("chapter_index", args.chapter_index)
+        chapters = [ch_sel]
     apply_chapter_enhancements(chapters, data, script_data)
     render_style, requested_theme = resolve_render_style_and_theme(
         payload=payload,
@@ -1882,8 +1898,11 @@ def main() -> None:
     raw_ar = (
         args.aspect_ratio
         or script_data.get("aspect_ratio")
+        or script_data.get("aspectRatio")
         or data.get("aspect_ratio")
+        or data.get("aspectRatio")
         or payload.get("aspect_ratio")
+        or payload.get("aspectRatio")
         or "16:9"
     )
     aspect_ratio, canvas_w, canvas_h = resolve_canvas_dimensions(raw_ar)
@@ -1892,6 +1911,47 @@ def main() -> None:
     ugc_config = resolve_ugc_config(payload, data, script_data, brand_kit=brand_kit)
     fal_api_key = resolve_fal_api_key(payload, ugc_config=ugc_config)
     job_id = str(payload.get("job_id") or payload.get("jobId") or data.get("job_id") or "default").strip()
+    if args.outro_only:
+        from engine.compositor import render_outro_only_mp4
+        outro_narration = str(
+            script_data.get("outro_narration")
+            or script_data.get("outro_cta")
+            or data.get("outro_narration")
+            or payload.get("outro_narration")
+            or ""
+        ).strip() or None
+        job_language = str(
+            script_data.get("ttsLanguageCode")
+            or script_data.get("language")
+            or data.get("ttsLanguageCode")
+            or data.get("language")
+            or payload.get("language")
+            or "mr-IN"
+        ).strip()
+        tts_provider = str(script_data.get("tts_provider") or data.get("tts_provider") or payload.get("tts_provider") or "").strip().lower() or None
+        voice_gender = str(script_data.get("voice_gender") or data.get("voice_gender") or payload.get("voice_gender") or "").strip().lower() or None
+        tts_model = str(script_data.get("tts_model") or data.get("tts_model") or payload.get("tts_model") or "").strip() or None
+        tts_speaker = str(script_data.get("speaker") or data.get("speaker") or payload.get("speaker") or "").strip() or None
+        brand_pronunciation = str(
+            script_data.get("brand_pronunciation") or data.get("brand_pronunciation") or payload.get("brand_pronunciation") or ""
+        ).strip()
+        outro_res = render_outro_only_mp4(
+            theme=theme,
+            canvas_w=canvas_w,
+            canvas_h=canvas_h,
+            work_dir=WORK_DIR,
+            output_mp4=args.output,
+            brand_kit=brand_kit,
+            outro_narration=outro_narration,
+            language=job_language,
+            tts_provider=tts_provider,
+            voice_gender=voice_gender,
+            tts_model=tts_model,
+            tts_speaker=tts_speaker,
+            brand_pronunciation=brand_pronunciation,
+        )
+        print(f"[OutroOnly] Saved outro to {args.output}: {outro_res}")
+        return
     covers = generate_job_covers(
         payload=payload,
         video_title=video_title,
@@ -1919,7 +1979,7 @@ def main() -> None:
         if "include_outro" in script_data
         else (data.get("include_outro") if "include_outro" in data else payload.get("include_outro", True))
     )
-    include_outro = False if str(raw_inc_outro).strip().lower() in ("false", "0", "no") or raw_inc_outro is False else True
+    include_outro = False if (args.chapter_index is not None or str(raw_inc_outro).strip().lower() in ("false", "0", "no") or raw_inc_outro is False) else True
     tts_provider = str(
         script_data.get("tts_provider") or data.get("tts_provider") or payload.get("tts_provider") or ""
     ).strip().lower() or None
@@ -2008,9 +2068,18 @@ def main() -> None:
     cursor_sec = 0.0
 
     job_language = str(
-        script_data.get("language")
+        script_data.get("ttsLanguageCode")
+        or script_data.get("language")
+        or script_data.get("language_code")
+        or script_data.get("gammaLanguage")
+        or data.get("ttsLanguageCode")
         or data.get("language")
+        or data.get("language_code")
+        or data.get("gammaLanguage")
+        or payload.get("ttsLanguageCode")
         or payload.get("language")
+        or payload.get("language_code")
+        or payload.get("gammaLanguage")
         or "mr-IN"
     ).strip()
     pronunciation_overrides = (
@@ -2326,10 +2395,16 @@ def main() -> None:
                 brand_pronunciation=brand_pronunciation,
                 include_outro=include_outro,
                 enable_sfx=(script_data.get("enable_sfx", data.get("enable_sfx", True)) is not False),
+                mode=str(script_data.get("mode") or data.get("mode") or payload.get("mode") or "").strip(),
             )
         _finalize_with_course_slates(args.output)
         srt_out = str(result_2d.get("srt_path") or "").strip()
         if srt_out and os.path.isfile(srt_out):
+            if args.chapter_index is not None:
+                ch_srt = os.path.splitext(args.output)[0] + ".srt"
+                if os.path.abspath(srt_out) != os.path.abspath(ch_srt):
+                    shutil.copyfile(srt_out, ch_srt)
+                    srt_out = ch_srt
             meta_file = os.path.join(WORK_DIR, "render_meta.json")
             try:
                 meta_d = json.load(open(meta_file, encoding="utf-8")) if os.path.isfile(meta_file) else {}
