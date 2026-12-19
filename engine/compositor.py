@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -1131,6 +1132,46 @@ def composite_vp9_alpha_overlay(base_mp4: str, overlay_webm: str, out_mp4: str) 
     return out_mp4
 
 
+def resolve_outro_text(
+    brand_kit: dict[str, Any] | None,
+    language: str = "mr-IN",
+    outro_narration: str | None = None,
+    *,
+    prefer_cta: bool = True,
+) -> tuple[str, str]:
+    """Resolve outro spoken text and inject brand_name into generic 'Follow for ...' CTAs."""
+    bk = brand_kit if isinstance(brand_kit, dict) else {}
+    bname = str(bk.get("brand_name") or "").strip()
+    lang_short = str(language or "mr-IN").split("-")[0].strip().lower()
+    if prefer_cta:
+        if lang_short == "en":
+            default_line = f"Follow {bname} for daily updates." if bname else "Follow for daily updates."
+        elif lang_short == "hi":
+            default_line = f"दैनिक अपडेट्स के लिए {bname} को फॉलो करें।" if bname else "दैनिक अपडेट्स के लिए फॉलो करें।"
+        else:
+            default_line = f"दररोजच्या अपडेट्ससाठी {bname} ला फॉलो करा." if bname else "दररोजच्या अपडेट्ससाठी फॉलो करा."
+        raw = str(outro_narration or bk.get("outro_cta") or bk.get("outro_tagline") or bk.get("cta_text") or "").strip()
+    else:
+        if lang_short == "en":
+            default_line = "Follow and subscribe for more updates!"
+        elif lang_short == "mr":
+            default_line = "अशाच माहितीपूर्ण व्हिडिओंसाठी चॅनलला फॉलो आणि सबस्क्राईब करा!"
+        else:
+            default_line = "ऐसे ही जानकारीपूर्ण वीडियो के लिए चैनल को फॉलो और सब्सक्राइब करें!"
+        raw = str(outro_narration or bk.get("outro_tagline") or bk.get("outro_cta") or "").strip()
+
+    outro_text = raw or default_line
+    if bname and re.match(r"^\s*follow\s+for\b", outro_text, re.IGNORECASE):
+        outro_text = re.sub(
+            r"^\s*follow\s+for\b",
+            f"Follow {bname} for",
+            outro_text,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+    return outro_text, bname
+
+
 def _probe_audio_duration(audio_path: str) -> float:
     """Measure exact audio duration in seconds via ffprobe."""
     if not audio_path or not os.path.isfile(audio_path):
@@ -1253,17 +1294,7 @@ def render_2d_animation_video(
     base_audio_dur = probed_audio_dur if probed_audio_dur > 0.5 else sum(raw_durs)
 
     if has_branded_outro:
-        lang_short = (language or "mr-IN").split("-")[0].strip().lower()
-        bname = str(bk.get("brand_name") or "").strip()
-        if lang_short == "en":
-            default_outro_line = f"Follow {bname} for daily updates." if bname else "Follow for daily updates."
-        elif lang_short == "hi":
-            default_outro_line = f"दैनिक अपडेट्स के लिए {bname} को फॉलो करें।" if bname else "दैनिक अपडेट्स के लिए फॉलो करें।"
-        else:
-            default_outro_line = f"दररोजच्या अपडेट्ससाठी {bname} ला फॉलो करा." if bname else "दररोजच्या अपडेट्ससाठी फॉलो करा."
-        outro_text = (bk.get("outro_cta") or bk.get("outro_tagline") or bk.get("cta_text") or "").strip() or default_outro_line
-        if bname and re.match(r"^\s*follow\s+for\b", outro_text, re.IGNORECASE):
-            outro_text = re.sub(r"^\s*follow\s+for\b", f"Follow {bname} for", outro_text, count=1, flags=re.IGNORECASE)
+        outro_text, bname = resolve_outro_text(bk, language=language or "mr-IN", prefer_cta=True)
         outro_wav = os.path.join(work_dir, "audio_outro.wav")
         synthesize_marathi_tts(
             text=outro_text,
@@ -1484,6 +1515,50 @@ def render_2d_animation_video(
                 for w in (ph.get("words") or [])
             ][:5]
             print(f"[2D-Playwright] Scene {idx + 1} caption preview: {first_5_words}", flush=True)
+
+            # Capability-gated Phase-1A locked HTML/GSAP template render (falls back cleanly to build_scene_html)
+            raw_tpl_id = str(shot.get("template_id") or sc_data.get("template_id") or "").strip()
+            if raw_tpl_id and not is_long_form:
+                from engine.version import CAPABILITIES as _ENGINE_CAPS
+
+                if "motion_graphics_v1" in _ENGINE_CAPS:
+                    from engine.gsap_template_renderer import (
+                        ALLOWED_TEMPLATES as _GSAP_TEMPLATES,
+                        render_gsap_template_with_fallback,
+                    )
+
+                    if raw_tpl_id in _GSAP_TEMPLATES:
+                        tpl_props = dict(sc_data.get("template_props") or {}) if isinstance(sc_data.get("template_props"), dict) else {}
+                        tpl_props.setdefault("style_preset", shot.get("style_preset") or sc_data.get("style_preset") or "editorial_light")
+                        tpl_props.setdefault("language", language or "en")
+                        tpl_props.setdefault("duration_sec", dur)
+                        tpl_props.setdefault("aspect_ratio", "9:16" if canvas_h > canvas_w else "16:9")
+                        tpl_props.setdefault("kicker", shot.get("kicker") or sc_data.get("kicker") or "")
+                        tpl_props.setdefault("headline", shot.get("scene_title") or sc_data.get("title") or "")
+                        tpl_props.setdefault("hero_stat", shot.get("highlight_stat") or sc_data.get("hero_stat") or "")
+                        tpl_props.setdefault("claim_short", shot.get("scene_title") or sc_data.get("title") or "")
+                        tpl_props.setdefault("citation_label", sc_data.get("citation_label") or "")
+                        tpl_props.setdefault("brand_name", (brand_kit or {}).get("brand_name") if isinstance(brand_kit, dict) else "")
+                        tpl_props.setdefault("handle", (brand_kit or {}).get("handle") if isinstance(brand_kit, dict) else "")
+                        tpl_props.setdefault("outro_tagline", (brand_kit or {}).get("outro_tagline") if isinstance(brand_kit, dict) else "")
+                        tpl_props.setdefault("primary_color", (brand_kit or {}).get("primary_color") if isinstance(brand_kit, dict) else "")
+                        tpl_props.setdefault("accent_color", (brand_kit or {}).get("accent_color") if isinstance(brand_kit, dict) else "")
+                        tpl_props.setdefault("logo_data_uri", (brand_kit or {}).get("logo_url") if isinstance(brand_kit, dict) else "")
+                        tpl_props.setdefault("scene_label", f"{idx + 1:02d}")
+                        if isolated_phrases and "phrases" not in tpl_props:
+                            tpl_props["phrases"] = isolated_phrases
+                        rendered_tpl = render_gsap_template_with_fallback(
+                            template_id=raw_tpl_id,
+                            props=tpl_props,
+                            out_mp4=scene_mp4,
+                            audio_wav=None,
+                            width=canvas_w,
+                            height=canvas_h,
+                            fps=30,
+                        )
+                        if rendered_tpl and os.path.isfile(rendered_tpl):
+                            scene_mp4s[idx] = rendered_tpl
+                            continue
 
             html_doc = build_scene_html(
                 shot=shot,
@@ -1815,17 +1890,13 @@ def render_outro_only_mp4(
     """Render a standalone branded Outro MP4 with unified-voice narration + tail silence."""
     os.makedirs(work_dir, exist_ok=True)
     os.makedirs(os.path.dirname(os.path.abspath(output_mp4)), exist_ok=True)
-    lang_low = str(language or "mr-IN").strip().lower()
     bk = brand_kit if isinstance(brand_kit, dict) else {}
-    default_cta = (
-        "Follow and subscribe for more updates!"
-        if lang_low.startswith("en")
-        else ("अशाच माहितीपूर्ण व्हिडिओंसाठी चॅनलला फॉलो आणि सबस्क्राईब करा!" if lang_low.startswith("mr") else "ऐसे ही जानकारीपूर्ण वीडियो के लिए चैनल को फॉलो और सब्सक्राइब करें!")
+    outro_text, bname_only = resolve_outro_text(
+        bk,
+        language=language or "mr-IN",
+        outro_narration=outro_narration,
+        prefer_cta=False,
     )
-    bname_only = str(bk.get("brand_name") or "").strip()
-    outro_text = str(outro_narration or bk.get("outro_tagline") or bk.get("outro_cta") or default_cta).strip()
-    if bname_only and re.match(r"^\s*follow\s+for\b", outro_text, re.IGNORECASE):
-        outro_text = re.sub(r"^\s*follow\s+for\b", f"Follow {bname_only} for", outro_text, count=1, flags=re.IGNORECASE)
     outro_wav = os.path.join(work_dir, "outro_only.wav")
     try:
         from tts_sarvam import synthesize_marathi_tts
