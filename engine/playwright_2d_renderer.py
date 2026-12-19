@@ -113,9 +113,12 @@ def _wrap_svg_lines(text: str, max_chars_per_line: int = 14, max_lines: int = 2)
 
 
 def _is_grounded_stat(stat_txt: str, shot: dict[str, Any]) -> bool:
-    """Reject unitless bare integer stats unless grounded in scene copy or paired with a unit/symbol."""
+    """Reject dates/date-fragments and unitless bare integer stats unless grounded in scene copy or paired with a unit/symbol."""
     s = str(stat_txt or "").strip()
     if not s:
+        return False
+    # Never render dates or truncated date fragments (e.g. "07-10", "07-10-2026", "2026-10-07", "10/07", "07.10.2026") inside stat gauges/donuts
+    if re.fullmatch(r"\d{1,4}[-/]\d{1,2}(?:[-/]\d{1,4})?|\d{1,4}\.\d{1,2}\.\d{1,4}", s):
         return False
     if re.fullmatch(r"\d+(?:\.\d+)?", s):
         if any(sym in s for sym in ("%", "₹", "$", "€", "£", "+")):
@@ -424,25 +427,27 @@ def _hero_svg_markup(svg_type: str, accent: str, stat_txt: str, shot: dict[str, 
           </g>
         </svg>"""
 
+    def _loc_svg(val: str) -> str:
+        return transliterate_marathi_text(val) if lang == "mr" else val
+
     if svg_type == "documents_checklist":
         raw_chk = shot_d.get("checklist") or shot_d.get("checklist_items") or shot_d.get("bullets") or []
-        chk_items = [html.escape(transliterate_marathi_text(str(c).strip())[:24]) for c in list(raw_chk) if str(c).strip()][:3]
+        chk_items: list[str] = []
+        for c in list(raw_chk):
+            txt_c = _truncate_words_safely(_loc_svg(str(c).strip()), max_chars=96, max_words=14)
+            if txt_c:
+                chk_items.append(txt_c)
+        chk_items = chk_items[:3]
         if chk_items:
-            cards_svg = []
-            for ci, c_txt in enumerate(chk_items):
-                cy = 34 + ci * 68
-                cards_svg.append(
-                    f'<g id="doc-card-{ci + 1}" transform="translate(64, {cy})">'
-                    f'<rect width="292" height="54" rx="12" fill="#0F172A" stroke="{accent}" stroke-width="2"/>'
-                    f'<circle cx="32" cy="27" r="14" fill="#22C55E" id="doc-tick-{ci + 1}" opacity="0.2"/>'
-                    f'<path d="M25 27 L30 32 L40 21" fill="none" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round"/>'
-                    f'<text x="64" y="34" fill="#FFFFFF" font-size="18" font-weight="700">{c_txt}</text>'
-                    f'</g>'
-                )
-            return f"""
-            <svg viewBox="0 0 420 260" class="hero-svg" data-kind="documents_checklist">
-              {''.join(cards_svg)}
-            </svg>"""
+            font_cls = " chk-latin" if lang == "en" else ""
+            rows_html = "".join(
+                f'<div class="chk-row{font_cls}">'
+                f'<span class="chk-num">{ci + 1}</span>'
+                f'<span class="chk-txt">{html.escape(c_txt)}</span>'
+                f'</div>'
+                for ci, c_txt in enumerate(chk_items)
+            )
+            return f'<div class="glass-hero checklist-card" id="glass-hero" data-kind="documents_checklist">{rows_html}</div>'
         svg_type = "stat_pulse"
 
     if svg_type == "eligibility_age":
@@ -556,18 +561,38 @@ def _hero_svg_markup(svg_type: str, accent: str, stat_txt: str, shot: dict[str, 
     # Hook alert, pill_grid, cta_share_card, and stat_spotlight (<=6 chars only)
     if svg_type == "pill_grid":
         raw_tags = shot_d.get("tags") or shot_d.get("bullets") or shot_d.get("points") or []
-        pills_txt: list[str] = []
+        candidates: list[str] = []
         for item_t in list(raw_tags):
             for part in re.split(r"[,/|]+", str(item_t)):
-                w_p = _truncate_words_safely(part.strip(), max_chars=34, max_words=5)
+                w_p = _truncate_words_safely(part.strip(), max_chars=38, max_words=5)
                 if w_p:
-                    pills_txt.append(w_p)
+                    candidates.append(w_p)
+        # Deduplicate case-insensitively and drop prefix/token overlaps (e.g. 'Indus Food 2027' vs 'Indus Food 2027 stall')
+        pills_txt: list[str] = []
+        for cand in candidates:
+            c_low = cand.lower().rstrip("….")
+            c_toks = set(re.findall(r"[a-z0-9\u0900-\u097F]+", c_low))
+            is_dup = False
+            for idx_ex, ex in enumerate(pills_txt):
+                e_low = ex.lower().rstrip("….")
+                e_toks = set(re.findall(r"[a-z0-9\u0900-\u097F]+", e_low))
+                if c_low == e_low or c_low in e_low or e_low in c_low:
+                    if len(c_low) < len(e_low) and not cand.endswith("…"):
+                        pills_txt[idx_ex] = cand
+                    is_dup = True
+                    break
+                if c_toks and e_toks and (len(c_toks & e_toks) / min(len(c_toks), len(e_toks))) >= 0.65:
+                    is_dup = True
+                    break
+            if not is_dup:
+                pills_txt.append(cand)
         if not pills_txt:
             t_words = [w for w in str(shot_d.get("title") or shot_d.get("scene_title") or "").split() if w]
             pills_txt = [" ".join(t_words[i : i + 2]) for i in range(0, min(6, len(t_words)), 2)] or ["Key Topic"]
+        font_cls = " chk-latin" if lang == "en" else ""
         pills_html = "".join(
-            f'<div class="tag-pill" id="tag-pill-{pi}" data-enter="{0.05 + pi * 0.14:.2f}">'
-            f'<span class="tag-dot"></span><span>{html.escape(transliterate_marathi_text(pt))}</span></div>'
+            f'<div class="tag-pill{font_cls}" id="tag-pill-{pi}" data-enter="{pi * 0.08:.2f}">'
+            f'<span class="tag-dot"></span><span>{html.escape(_loc_svg(pt))}</span></div>'
             for pi, pt in enumerate(pills_txt[:4])
         )
         return f'<div class="glass-hero pill-grid-card" id="glass-hero" data-kind="pill_grid">{pills_html}</div>'
@@ -598,7 +623,18 @@ def _hero_svg_markup(svg_type: str, accent: str, stat_txt: str, shot: dict[str, 
           <div class="hook-bar-track"><div class="hook-bar-fill" id="hook-bar-fill"></div></div>
         </div>"""
 
-    # Stat spotlight: strictly for short numeric stats (<= 6 chars) with overflow: visible
+    # Stat spotlight: strictly for grounded short numeric stats (<= 6 chars, never dates) with overflow: visible
+    if not _is_grounded_stat(stat_txt, shot_d):
+        safe_title = html.escape(transliterate_marathi_text(str(shot_d.get("title") or shot_d.get("scene_title") or "")[:64]))
+        return f"""
+        <div class="glass-hero hook-card" id="glass-hero" data-kind="hook_alert">
+          <div class="hook-live-row">
+            <span class="live-dot" id="hook-live-dot"></span>
+            <span class="hook-kicker">{html.escape(stat_txt.strip() or "UPDATE")}</span>
+          </div>
+          <div class="hook-headline">{safe_title}</div>
+          <div class="hook-bar-track"><div class="hook-bar-fill" id="hook-bar-fill"></div></div>
+        </div>"""
     ring_lbl = html.escape((stat_txt.strip() or f"#{shot_d.get('index', 0) + 1:02d}")[:6])
     ring_fs = 42 if len(ring_lbl) <= 4 else 32
     sub_lbl = html.escape(transliterate_marathi_text(str(shot_d.get("title") or shot_d.get("scene_title") or "")[:36]))
@@ -642,6 +678,9 @@ def _website_mockup_markup(snapshot: dict[str, Any], is_portrait: bool) -> str:
     if not img_uri:
         return ""
     domain = html.escape(str(snapshot.get("domain") or "portal"))
+    img_w = int(snapshot.get("img_width") or snapshot.get("image_width") or 0)
+    img_h = int(snapshot.get("img_height") or snapshot.get("image_height") or 0)
+    dim_attrs = f' data-img-w="{img_w}" data-img-h="{img_h}"' if (img_w > 0 and img_h > 0) else ""
     if is_portrait:
         return f"""
         <div class="device-frame phone-frame">
@@ -649,7 +688,7 @@ def _website_mockup_markup(snapshot: dict[str, Any], is_portrait: bool) -> str:
             <span class="phone-notch"></span>
             <span class="domain-pill">https://{domain}</span>
           </div>
-          <div class="mockup-viewport"><img id="website-shot" src="{img_uri}" alt="{domain}" /></div>
+          <div class="mockup-viewport"><img id="website-shot" src="{img_uri}" alt="{domain}"{dim_attrs} /></div>
         </div>"""
     return f"""
     <div class="device-frame browser-frame">
@@ -659,7 +698,7 @@ def _website_mockup_markup(snapshot: dict[str, Any], is_portrait: bool) -> str:
         </div>
         <div class="domain-pill">https://{domain}</div>
       </div>
-      <div class="mockup-viewport"><img id="website-shot" src="{img_uri}" alt="{domain}" /></div>
+      <div class="mockup-viewport"><img id="website-shot" src="{img_uri}" alt="{domain}"{dim_attrs} /></div>
     </div>"""
 
 
@@ -782,11 +821,12 @@ html, body {{
 <script>
 function easeOut(x) {{ const c = Math.max(0, Math.min(1, x)); return c === 1 ? 1 : 1 - Math.pow(2, -10 * c); }}
 window.__setTime = function(t) {{
-  const p = easeOut(t / 0.55);
+  const ep = easeOut(t / 0.35);
+  const p = 0.85 + 0.15 * ep;
   const c = document.getElementById('outro-card');
   if (c) {{
     c.style.opacity = p.toFixed(3);
-    c.style.transform = `translateY(${{((1 - p) * 28).toFixed(1)}}px) scale(${{(0.94 + 0.06 * p).toFixed(4)}})`;
+    c.style.transform = `translateY(${{((1 - ep) * 14).toFixed(1)}}px) scale(${{(0.97 + 0.03 * ep).toFixed(4)}})`;
   }}
 }};
 window.__setTime(0);
@@ -1023,6 +1063,7 @@ def build_scene_html(
         bullets.append(b_clean)
     bullets = bullets[:3]
 
+    svg_type = ""
     website_markup = _website_mockup_markup(website_snapshot, is_portrait=is_portrait) if isinstance(website_snapshot, dict) else ""
     custom_img_uri = _image_to_data_uri(str(custom_image_path or ""), min_bytes=1024) if custom_image_path else ""
     if website_markup:
@@ -1037,6 +1078,27 @@ def build_scene_html(
     else:
         svg_type = select_hero_svg_type(shot, scene_index=scene_index, total_scenes=total_scenes)
         base_visual_markup = _hero_svg_markup(svg_type, accent, stat_txt, shot=shot, lang_short=lang_short)
+
+    # Suppress redundant lower bullet list when documents_checklist or pill_grid already displays the same items
+    if svg_type in ("documents_checklist", "pill_grid") and bullets:
+        raw_hero_items = (
+            (shot.get("checklist") or shot.get("bullets") or shot.get("points") or [])
+            if svg_type == "documents_checklist"
+            else (shot.get("tags") or shot.get("bullets") or shot.get("points") or [])
+        )
+        hero_norms = [
+            re.sub(r"\s+", " ", str(x).strip().rstrip(".").lower())
+            for x in raw_hero_items
+            if str(x).strip()
+        ]
+        if hero_norms:
+            matches = 0
+            for b in bullets:
+                b_norm = re.sub(r"\s+", " ", str(b).strip().rstrip(".").lower())
+                if any(b_norm in h or h in b_norm for h in hero_norms):
+                    matches += 1
+            if (matches / len(bullets)) >= 0.70:
+                bullets = []
 
     active_framing = resolve_character_framing(character_framing, scene_index, total_scenes) if characters_enabled else "chart_cutaway"
     # Omit floating corner_pip when a website mockup is rendered; retire stick avatar unless explicitly requested
@@ -1294,6 +1356,21 @@ html, body {{
 .stat-card {{ align-items: center; text-align: center; padding: 20px 28px; }}
 .stat-ring-svg {{ width: 210px; height: 210px; }}
 .stat-sub {{ font-size: 22px; font-weight: 700; color: #E2E8F0; line-height: 1.3; }}
+.checklist-card {{ gap: 14px; padding: 24px 26px; }}
+.chk-row {{
+  display: flex; align-items: center; gap: 14px;
+  padding: 12px 18px; border-radius: 14px;
+  background: rgba(255,255,255,0.08); border: 1.5px solid rgba(255,255,255,0.16);
+}}
+.chk-num {{
+  flex: 0 0 32px; height: 32px; border-radius: 99px;
+  background: var(--brand-accent); color: #0F172A;
+  font-family: 'Inter', 'DejaVu Sans', 'Liberation Sans', Arial, sans-serif;
+  font-size: 17px; font-weight: 900;
+  display: inline-flex; align-items: center; justify-content: center;
+}}
+.chk-txt {{ font-size: 22px; font-weight: 700; color: #FFFFFF; line-height: 1.3; }}
+.chk-latin {{ font-family: 'Inter', 'DejaVu Sans', 'Liberation Sans', Arial, sans-serif; }}
 .pill-grid-card {{ flex-direction: row; flex-wrap: wrap; justify-content: center; gap: 14px; padding: 26px 22px; }}
 .tag-pill {{
   display: inline-flex; align-items: center; gap: 10px;
@@ -1445,10 +1522,10 @@ html, body {{
   {watermark_html}
   <div class="stage">
     <div class="hero-box" id="hero-box">{hero_inner_markup}</div>
-    <div class="card-box" id="card-box">
+    <div class="card-box{' chk-latin' if lang_short == 'en' else ''}" id="card-box">
       {stat_html}
       <div class="headline" id="headline">{html.escape(title_txt)}</div>
-      <ul class="bullets">{bullets_html}</ul>
+      {f'<ul class="bullets">{bullets_html}</ul>' if bullets_html else ''}
     </div>
   </div>
   <div class="caption-wrap"><div class="caption-pill" id="caption-pill"></div></div>
@@ -1511,8 +1588,10 @@ window.__setTime = function(t) {{
   setAnimChoreo(document.getElementById('hero-box'), t, 0.0, 0.22);
   setAnimChoreo(document.getElementById('card-box'), t, 0.0, 0.22);
   document.querySelectorAll('.tag-pill').forEach((tp) => {{
-    const ent = parseFloat(tp.getAttribute('data-enter') || '0.05');
-    setAnim(tp, t, ent, 0.24, 0, 12, 0.94);
+    const ent = parseFloat(tp.getAttribute('data-enter') || '0.0');
+    const ep = easeOut((t - ent) / 0.22);
+    tp.style.opacity = (0.85 + 0.15 * ep).toFixed(3);
+    tp.style.transform = `translateY(${{((1 - ep) * 6).toFixed(1)}}px) scale(${{(0.97 + 0.03 * ep).toFixed(4)}})`;
   }});
   const ctaBtn = document.getElementById('cta-save-btn');
   if (ctaBtn) ctaBtn.style.transform = `scale(${{(1.0 + 0.04 * Math.abs(Math.sin(t * 2.8))).toFixed(3)}})`;
@@ -1603,15 +1682,30 @@ window.__setTime = function(t) {{
     }});
   }}
 
-  // Live website scroll-pan + 1.00 -> 1.03 zoom (cubic-bezier(0.25, 0.1, 0.25, 1) curve)
+  // Clamped live website scroll-pan with hold -> easeInOutCubic -> hold pacing (zero overscroll void)
   const webShot = document.getElementById('website-shot');
   if (webShot && webShot.parentElement) {{
+    const vpW = webShot.parentElement.clientWidth || 430;
     const vpH = webShot.parentElement.clientHeight || 360;
-    const imgH = webShot.getBoundingClientRect().height / (1 + 0.03 * prog) || webShot.naturalHeight || vpH;
-    const maxPan = Math.max(0, imgH - vpH);
-    const cp = prog < 0.5 ? 2 * prog * prog : 1 - Math.pow(-2 * prog + 2, 2) / 2;
-    const panY = -(maxPan * cp);
-    const zoom = 1.0 + 0.03 * prog;
+    const natW = parseFloat(webShot.getAttribute('data-img-w')) || webShot.naturalWidth || 0;
+    const natH = parseFloat(webShot.getAttribute('data-img-h')) || webShot.naturalHeight || 0;
+    const renderedH = (natW > 0 && natH > 0) ? (vpW * (natH / natW)) : (webShot.getBoundingClientRect().height || vpH);
+    const rawMaxScroll = Math.max(0, renderedH - vpH);
+    const maxPanPx = vpH * 1.1; // gentle 0.8x-1.3x mockup viewport travel cap
+    const targetPan = Math.min(rawMaxScroll, maxPanPx);
+    let ep = 0;
+    if (targetPan > 0) {{
+      if (prog <= 0.18) {{
+        ep = 0;
+      }} else if (prog >= 0.82) {{
+        ep = 1;
+      }} else {{
+        const u = (prog - 0.18) / (0.82 - 0.18);
+        ep = u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2;
+      }}
+    }}
+    const panY = -Math.max(0, Math.min(rawMaxScroll, targetPan * ep));
+    const zoom = (targetPan > 0) ? (1.0 + 0.025 * ep) : 1.0;
     webShot.style.transform = `translateY(${{panY.toFixed(1)}}px) scale(${{zoom.toFixed(4)}})`;
   }}
 
@@ -1683,14 +1777,16 @@ window.__setTime = function(t) {{
   const capEl = document.getElementById('caption-pill');
   if (capEl) {{
     let active = null;
+    let lastEnded = null;
     for (const p of PHRASES) {{
       const pStMs = (p.start_ms !== undefined) ? p.start_ms : ((p.start || 0) * 1000.0);
       const pEnMs = (p.end_ms !== undefined) ? p.end_ms : ((p.end || 9999) * 1000.0);
       if (localTMs >= pStMs && localTMs <= pEnMs) {{ active = p; break; }}
+      if (localTMs > pEnMs) {{ lastEnded = p; }}
     }}
     if (!active && PHRASES.length) {{
       const firstSt = (PHRASES[0].start_ms !== undefined) ? PHRASES[0].start_ms : ((PHRASES[0].start || 0) * 1000.0);
-      active = (localTMs < firstSt) ? PHRASES[0] : PHRASES[PHRASES.length - 1];
+      active = (localTMs < firstSt) ? PHRASES[0] : (lastEnded || PHRASES[PHRASES.length - 1]);
     }}
     if (active && active.words && active.words.length) {{
       capEl.innerHTML = active.words.map((w) => {{

@@ -50,8 +50,45 @@ def pick_preferred_snapshot_url(*candidates: str) -> str:
     return valid[0]
 
 
-def _dismiss_popups(page: Any) -> None:
-    """Press Escape and click common visible modal/cookie close buttons."""
+def _dismiss_popups(page: Any, target_language: str = "en") -> None:
+    """Dismiss language-chooser modals, cookie banners, and blocking full-viewport overlays."""
+    lang_short = str(target_language or "en").split("-")[0].strip().lower()
+    lang_btn_map = {
+        "en": ("English", "ENG", "Continue in English"),
+        "hi": ("हिन्दी", "हिंदी", "Hindi"),
+        "mr": ("मराठी", "Marathi"),
+    }
+    preferred_labels = lang_btn_map.get(lang_short, ("English",))
+
+    # 1. Detect and click language-selection modals (common on Indian govt portals)
+    try:
+        has_lang_modal = page.evaluate(
+            """() => {
+                const txt = (document.body ? document.body.innerText : '').toLowerCase();
+                return txt.includes('preferred language') || txt.includes('select language') || txt.includes('choose language') || txt.includes('भाषा चुनें');
+            }"""
+        )
+        if has_lang_modal:
+            for lbl in preferred_labels:
+                for sel in (
+                    f"[role='dialog'] button:has-text('{lbl}')",
+                    f"[role='dialog'] a:has-text('{lbl}')",
+                    f"[class*='modal' i] button:has-text('{lbl}')",
+                    f"[class*='modal' i] a:has-text('{lbl}')",
+                    f"button:has-text('{lbl}')",
+                    f"a:has-text('{lbl}')",
+                ):
+                    try:
+                        loc = page.locator(sel).first
+                        if loc.is_visible(timeout=250):
+                            loc.click(timeout=500)
+                            page.wait_for_timeout(350)
+                            break
+                    except Exception:
+                        continue
+    except Exception:
+        pass
+
     try:
         page.keyboard.press("Escape")
     except Exception:
@@ -66,12 +103,50 @@ def _dismiss_popups(page: Any) -> None:
         except Exception:
             continue
 
+    # 2. Remove any remaining blocking fixed/modal backdrop covering >45% of the viewport,
+    #    and hide small floating corner chatbot / launcher widgets before snapping.
+    try:
+        page.evaluate(
+            """() => {
+                const vw = window.innerWidth || 1080;
+                const vh = window.innerHeight || 900;
+                document.querySelectorAll('[role="dialog"], .modal, .modal-backdrop, [class*="modal" i], [class*="overlay" i], [class*="popup" i]').forEach((el) => {
+                    const st = window.getComputedStyle(el);
+                    if (!st || st.display === 'none' || st.visibility === 'hidden') return;
+                    const r = el.getBoundingClientRect();
+                    if (st.position === 'fixed' && r.width >= vw * 0.45 && r.height >= vh * 0.45) {
+                        el.remove();
+                    }
+                });
+                const chatRe = /(chat|bot|whatsapp|vaani|vani|assist|helpdesk|feedback|cookie|launcher|widget|float)/i;
+                document.querySelectorAll('body *').forEach((el) => {
+                    const st = window.getComputedStyle(el);
+                    if (!st || st.display === 'none' || st.visibility === 'hidden') return;
+                    if (st.position !== 'fixed' && st.position !== 'sticky') return;
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0) return;
+                    const z = parseInt(st.zIndex, 10) || 0;
+                    const meta = [el.id || '', typeof el.className === 'string' ? el.className : '', el.getAttribute('aria-label') || '', el.getAttribute('title') || ''].join(' ');
+                    const isCornerBubble = r.width <= 260 && r.height <= 260 && (r.right >= vw - 180 || r.left <= 180) && r.bottom >= vh - 260;
+                    if ((isCornerBubble && z >= 20) || (chatRe.test(meta) && r.width <= 420 && r.height <= 420 && z >= 10)) {
+                        el.style.setProperty('display', 'none', 'important');
+                        el.style.setProperty('visibility', 'hidden', 'important');
+                    }
+                });
+                if (document.body) document.body.style.overflow = 'auto';
+                if (document.documentElement) document.documentElement.style.overflow = 'auto';
+            }"""
+        )
+    except Exception:
+        pass
+
 
 def capture_website_snapshot(
     url: str,
     out_path: str,
     aspect_ratio: str = "16:9",
     timeout_ms: int = 20000,
+    language: str = "en-IN",
 ) -> dict[str, Any] | None:
     """Capture a 2x Retina desktop/mobile PNG screenshot of `url` via headless Chromium."""
     clean_url = (url or "").strip()
@@ -87,7 +162,8 @@ def capture_website_snapshot(
 
     is_mobile = ar_norm == "9:16"
     vw, vh = (430, 932) if is_mobile else (1440, 900)
-    max_cap_h = 2600 if is_mobile else 2400
+    # Keep captures focused around header + updates (~1.8x-2.2x mockup viewport height, never 5000px dumps)
+    max_cap_h = int(round(max(vh, vw * 2.25))) if is_mobile else int(round(vw * 1.35))
     ua = _MOBILE_UA if is_mobile else _DESKTOP_UA
 
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
@@ -121,27 +197,62 @@ def capture_website_snapshot(
                     print(f"[WebsiteSnapshot] Failed for {clean_url} (status_code={goto_resp.status}); falling back to SVG.", flush=True)
                     return None
 
-                _dismiss_popups(page)
-                # Smooth scroll down and back up to trigger lazy-loaded images
-                page.evaluate(
-                    """async () => {
-                        const h = Math.min(document.body.scrollHeight || 1800, 2600);
-                        for (let y = 0; y <= h; y += 350) {
-                            window.scrollTo(0, y);
-                            await new Promise(r => setTimeout(r, 90));
-                        }
-                        window.scrollTo(0, 0);
-                    }"""
-                )
-                page.wait_for_timeout(900)
-                _dismiss_popups(page)
+                _dismiss_popups(page, target_language=language)
+
+                # On bare domain roots, jump directly to a visible News / Updates / Tenders / Announcements section
+                # before snapping, skipping hero carousels, icon tiles, and minister/leader portrait galleries.
+                clip_y = 0
+                is_bare_root = not (parsed.path and parsed.path.strip("/")) and not parsed.query
+                if is_bare_root:
+                    try:
+                        found_y = page.evaluate(
+                            """() => {
+                                const kws = ['news & events', 'news and events', 'news & highlights', 'news and highlights', 'latest updates', "what's new", 'notifications', 'orders', 'circulars', 'tenders', 'announcements', 'news'];
+                                const els = Array.from(document.querySelectorAll('h1, h2, h3, h4, section, div[class*="news" i], div[class*="update" i], div[class*="tender" i], div[class*="highlight" i]'));
+                                for (const el of els) {
+                                    const t = (el.innerText || '').trim().toLowerCase();
+                                    if (t.length > 3 && t.length < 90 && kws.some(k => t.includes(k))) {
+                                        const rect = el.getBoundingClientRect();
+                                        if (rect.width > 80 && rect.height > 10) {
+                                            const absY = Math.max(0, Math.round(rect.top + window.scrollY - 24));
+                                            window.scrollTo(0, absY);
+                                            return absY;
+                                        }
+                                    }
+                                }
+                                return 0;
+                            }"""
+                        )
+                        if isinstance(found_y, (int, float)) and found_y > 0:
+                            clip_y = int(found_y)
+                            page.wait_for_timeout(450)
+                            _dismiss_popups(page, target_language=language)
+                    except Exception:
+                        clip_y = 0
+
+                if clip_y == 0:
+                    # Smooth scroll down and back up to trigger lazy-loaded images
+                    page.evaluate(
+                        """async () => {
+                            const h = Math.min(document.body.scrollHeight || 1800, 2600);
+                            for (let y = 0; y <= h; y += 350) {
+                                window.scrollTo(0, y);
+                                await new Promise(r => setTimeout(r, 90));
+                            }
+                            window.scrollTo(0, 0);
+                        }"""
+                    )
+                    page.wait_for_timeout(900)
+                    _dismiss_popups(page, target_language=language)
 
                 scroll_h = int(page.evaluate("() => Math.max(document.body.scrollHeight || 0, document.documentElement.scrollHeight || 0)") or vh)
-                cap_h = max(vh, min(scroll_h, max_cap_h))
+                if clip_y >= scroll_h - 100:
+                    clip_y = 0
+                cap_h = max(min(vh, max(1, scroll_h - clip_y)), min(max(1, scroll_h - clip_y), max_cap_h))
                 page.screenshot(
                     path=out_path,
                     full_page=True,
-                    clip={"x": 0, "y": 0, "width": vw, "height": cap_h},
+                    clip={"x": 0, "y": clip_y, "width": vw, "height": cap_h},
                 )
                 title = (page.title() or "").strip()
             finally:
@@ -171,7 +282,9 @@ def capture_website_snapshot(
                 "image_data_uri": data_uri,
                 "page_title": title,
                 "domain": parsed.netloc,
-                "image_height": cap_h * 2,
+                "img_width": int(w_im),
+                "img_height": int(h_im),
+                "image_height": int(h_im),
             }
             _SNAPSHOT_CACHE[cache_key] = result
             return dict(result)
