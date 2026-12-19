@@ -16,7 +16,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-TEMPLATE_VERSION = "1.0.0"
+TEMPLATE_VERSION = "1.1.0"
+COMPATIBLE_TEMPLATE_VERSIONS: tuple[str, ...] = ("1.0.0", "1.1.0")
+DEFAULT_MP4_CRF = 22
 
 ALLOWED_TEMPLATES: tuple[str, ...] = (
     "kinetic_hook_9x16",
@@ -24,12 +26,52 @@ ALLOWED_TEMPLATES: tuple[str, ...] = (
     "brand_bumper_3s",
 )
 
-ALLOWED_STYLE_PRESETS: tuple[str, ...] = (
-    "editorial_light",
-    "poster_color_block",
-    "cinematic_dark",
-    "paper_print",
-)
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_TEMPLATES_DIR = _REPO_ROOT / "motion_engine" / "templates"
+_FONTS_DIR = _REPO_ROOT / "assets" / "fonts"
+_GSAP_JS_PATH = _REPO_ROOT / "motion_engine" / "lib" / "gsap.min.js"
+_STYLE_PRESETS_PATH = _REPO_ROOT / "motion_engine" / "style_presets.json"
+
+
+def _load_style_presets() -> list[dict[str, Any]]:
+    raw = json.loads(_STYLE_PRESETS_PATH.read_text(encoding="utf-8"))
+    if not isinstance(raw, list) or not raw:
+        raise RuntimeError(f"Invalid style_presets.json at {_STYLE_PRESETS_PATH}")
+    return [item for item in raw if isinstance(item, dict) and item.get("id")]
+
+
+STYLE_PRESETS: list[dict[str, Any]] = _load_style_presets()
+STYLE_PRESETS_BY_ID: dict[str, dict[str, Any]] = {str(p["id"]): p for p in STYLE_PRESETS}
+ALLOWED_STYLE_PRESETS: tuple[str, ...] = tuple(str(p["id"]) for p in STYLE_PRESETS)
+
+
+def get_preset_crf_override(style_preset: str | None, default_crf: int = DEFAULT_MP4_CRF) -> int:
+    """Return banding-resistant CRF override for a preset, or default CRF."""
+    entry = STYLE_PRESETS_BY_ID.get(str(style_preset or "").strip())
+    if entry and entry.get("crf_override") is not None:
+        return int(entry["crf_override"])
+    return int(default_crf)
+
+
+def apply_render_budget_guard(style_preset: str, duration_sec: float) -> tuple[str, str | None]:
+    """Automatically downgrade heavy/medium presets when segment duration exceeds budget."""
+    req = str(style_preset or "").strip()
+    entry = STYLE_PRESETS_BY_ID.get(req)
+    if not entry:
+        return (req, None)
+    max_sec = entry.get("max_segment_sec")
+    fallback = entry.get("long_segment_fallback_preset")
+    if max_sec is None or not fallback:
+        return (req, None)
+    try:
+        dur = float(duration_sec)
+        cap = float(max_sec)
+    except (TypeError, ValueError):
+        return (req, None)
+    if dur > cap:
+        reason = f"duration_exceeds_{cap:g}s_budget"
+        return (str(fallback), reason)
+    return (req, None)
 
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 _PROPS_SCRIPT_RE = re.compile(
@@ -54,12 +96,6 @@ _STRING_CAPS: dict[str, int] = {
     "aspect_ratio": 8,
 }
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-_TEMPLATES_DIR = _REPO_ROOT / "motion_engine" / "templates"
-_FONTS_DIR = _REPO_ROOT / "assets" / "fonts"
-_GSAP_JS_PATH = _REPO_ROOT / "motion_engine" / "lib" / "gsap.min.js"
-
-
 def serialize_props_safe(props: dict[str, Any]) -> str:
     """Serialize props dict to JSON escaping ``</`` to prevent ``</script>`` breakouts."""
     raw = json.dumps(props, ensure_ascii=False, separators=(",", ":"))
@@ -74,6 +110,24 @@ def is_allowed_logo_uri(uri: Any) -> bool:
     if not s:
         return False
     return s.startswith("data:image/") or s.startswith("https://")
+
+
+def is_allowed_photo_uri(uri: Any) -> bool:
+    """Allow only PNG/JPEG/WEBP base64 data URIs or ``https://`` URLs for photos (blocks SVG/JS)."""
+    if not isinstance(uri, str):
+        return False
+    s = uri.strip()
+    if not s:
+        return False
+    lower = s.lower()
+    if lower.startswith("data:image/svg") or lower.startswith("javascript:"):
+        return False
+    return (
+        lower.startswith("data:image/png;base64,")
+        or lower.startswith("data:image/jpeg;base64,")
+        or lower.startswith("data:image/webp;base64,")
+        or s.startswith("https://")
+    )
 
 
 def validate_template_props(template_id: str, props: dict[str, Any] | None) -> dict[str, Any]:
@@ -113,6 +167,17 @@ def validate_template_props(template_id: str, props: dict[str, Any] | None) -> d
         if len(slogo) > 2_000_000:
             raise ValueError("logo_data_uri exceeds 2 MB cap")
         out["logo_data_uri"] = slogo
+
+    raw_photo = props.get("photo_data_uri")
+    if raw_photo is not None and str(raw_photo).strip():
+        sphoto = str(raw_photo).strip()
+        if not is_allowed_photo_uri(sphoto):
+            raise ValueError(
+                "photo_data_uri must be data:image/(png|jpeg|webp);base64,... or https:// (SVG/JS blocked)"
+            )
+        if len(sphoto) > 2_000_000:
+            raise ValueError("photo_data_uri exceeds 2 MB cap")
+        out["photo_data_uri"] = sphoto
 
     default_dur = 3.0 if tid == "brand_bumper_3s" else 3.5
     max_dur = 15.0 if tid == "brand_bumper_3s" else 30.0
@@ -184,6 +249,9 @@ def get_template_cache_fields(
     preset = str(scene_or_shot.get("style_preset") or "").strip()
     if preset not in ALLOWED_STYLE_PRESETS:
         preset = "cinematic_dark" if tid == "brand_bumper_3s" else "editorial_light"
+    raw_dur = scene_or_shot.get("duration_sec") or scene_or_shot.get("duration")
+    if raw_dur is not None:
+        preset, _guard_reason = apply_render_budget_guard(preset, float(raw_dur))
     return (tid, TEMPLATE_VERSION, preset)
 
 
@@ -256,8 +324,30 @@ def resolve_scene_motion_template(
         except (TypeError, ValueError):
             pass
 
+    guard_dur = src.get("duration_sec") or src.get("duration") or base_meta.get("duration_sec")
+    if guard_dur is not None:
+        try:
+            req_p = str(base_meta["style_preset"])
+            eff_p, g_reason = apply_render_budget_guard(req_p, float(guard_dur))
+            if g_reason:
+                base_meta["style_preset"] = eff_p
+                base_meta["budget_guard_reason"] = g_reason
+                print(
+                    f"[MotionGraphics] budget_guard requested={req_p} effective={eff_p} "
+                    f"duration_sec={float(guard_dur):.2f} reason={g_reason}",
+                    flush=True,
+                )
+        except (TypeError, ValueError):
+            pass
+
     if is_outro:
-        return ("brand_bumper_3s", {**base_meta, "style_preset": mt_preset or "cinematic_dark"}, "top_level_outro_bumper")
+        outro_p = mt_preset or "cinematic_dark"
+        if guard_dur is not None:
+            try:
+                outro_p, _ = apply_render_budget_guard(outro_p, float(guard_dur))
+            except (TypeError, ValueError):
+                pass
+        return ("brand_bumper_3s", {**base_meta, "style_preset": outro_p}, "top_level_outro_bumper")
 
     if _has_verified_show_in_video_citation(src) and not has_website_snapshot:
         return ("citation_stat_card", base_meta, "verified_citation_stat_card")
@@ -429,11 +519,33 @@ def render_gsap_segment_mp4(
     width: int | None = None,
     height: int | None = None,
     fps: int = 30,
+    render_report: dict[str, Any] | None = None,
 ) -> str:
     """Render a locked GSAP template to H.264 MP4 (yuv420p, SAR 1:1, 48kHz stereo AAC)."""
     validated = validate_template_props(template_id, props)
     w, h = _resolve_dimensions(template_id, validated, width, height)
     dur = float(validated["duration_sec"])
+    req_preset = str(validated["style_preset"])
+    eff_preset, guard_reason = apply_render_budget_guard(req_preset, dur)
+    if guard_reason:
+        validated["style_preset"] = eff_preset
+        print(
+            f"[MotionGraphics] budget_guard requested={req_preset} effective={eff_preset} "
+            f"duration_sec={dur:.2f} reason={guard_reason}",
+            flush=True,
+        )
+        if isinstance(render_report, dict):
+            guards = render_report.setdefault("budget_guard_applied", [])
+            if isinstance(guards, list):
+                guards.append(
+                    {
+                        "template_id": template_id,
+                        "requested": req_preset,
+                        "effective": eff_preset,
+                        "duration_sec": round(dur, 2),
+                        "reason": guard_reason,
+                    }
+                )
     os.makedirs(os.path.dirname(os.path.abspath(out_mp4)), exist_ok=True)
 
     has_wav = bool(audio_wav and os.path.isfile(audio_wav) and os.path.getsize(audio_wav) > 0)
@@ -449,6 +561,7 @@ def render_gsap_segment_mp4(
     else:
         cmd.extend(["-f", "lavfi", "-i", f"anullsrc=r=48000:cl=stereo:d={dur:.3f}"])
 
+    crf_val = get_preset_crf_override(validated.get("style_preset"), DEFAULT_MP4_CRF)
     cmd.extend(
         [
             "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1:1",
@@ -456,7 +569,7 @@ def render_gsap_segment_mp4(
             "-map", "1:a:0",
             "-c:v", "libx264",
             "-preset", "fast",
-            "-crf", "22",
+            "-crf", str(crf_val),
             "-pix_fmt", "yuv420p",
             "-r", str(int(fps)),
             "-ar", "48000",
@@ -496,6 +609,7 @@ def render_gsap_alpha_webm(
     width: int | None = None,
     height: int | None = None,
     fps: int = 30,
+    render_report: dict[str, Any] | None = None,
 ) -> str:
     """Render a transparent GSAP overlay to VP9 WebM (yuva420p, auto-alt-ref 0)."""
     alpha_props = dict(props or {})
@@ -503,6 +617,27 @@ def render_gsap_alpha_webm(
     validated = validate_template_props(template_id, alpha_props)
     w, h = _resolve_dimensions(template_id, validated, width, height)
     dur = float(validated["duration_sec"])
+    req_preset = str(validated["style_preset"])
+    eff_preset, guard_reason = apply_render_budget_guard(req_preset, dur)
+    if guard_reason:
+        validated["style_preset"] = eff_preset
+        print(
+            f"[MotionGraphics] budget_guard requested={req_preset} effective={eff_preset} "
+            f"duration_sec={dur:.2f} reason={guard_reason}",
+            flush=True,
+        )
+        if isinstance(render_report, dict):
+            guards = render_report.setdefault("budget_guard_applied", [])
+            if isinstance(guards, list):
+                guards.append(
+                    {
+                        "template_id": template_id,
+                        "requested": req_preset,
+                        "effective": eff_preset,
+                        "duration_sec": round(dur, 2),
+                        "reason": guard_reason,
+                    }
+                )
     os.makedirs(os.path.dirname(os.path.abspath(out_webm)), exist_ok=True)
 
     cmd = [
@@ -562,6 +697,7 @@ def render_gsap_template_with_fallback(
             width=width,
             height=height,
             fps=fps,
+            render_report=render_report,
         )
     except Exception as exc:
         reason = f"gsap_template_fallback:{template_id}:{type(exc).__name__}:{exc}"
