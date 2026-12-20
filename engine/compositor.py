@@ -1562,6 +1562,8 @@ def render_2d_animation_video(
                     tpl_props["items"] = sc_data.get("items")
                 if sc_data.get("snapshot_data_uri") and "snapshot_data_uri" not in tpl_props:
                     tpl_props["snapshot_data_uri"] = sc_data.get("snapshot_data_uri")
+                if sc_data.get("motif_key") and "motif_key" not in tpl_props:
+                    tpl_props["motif_key"] = sc_data.get("motif_key")
                 tpl_props.setdefault("brand_name", (brand_kit or {}).get("brand_name") if isinstance(brand_kit, dict) else "")
                 tpl_props.setdefault("handle", (brand_kit or {}).get("handle") if isinstance(brand_kit, dict) else "")
                 tpl_props.setdefault("outro_tagline", (brand_kit or {}).get("outro_tagline") if isinstance(brand_kit, dict) else "")
@@ -1694,7 +1696,11 @@ def render_2d_animation_video(
                 height=canvas_h,
                 fps=30,
             )
-        if not outro_rendered_gsap:
+        if outro_rendered_gsap and os.path.isfile(outro_rendered_gsap):
+            scene_mp4s.append(outro_rendered_gsap)
+            durations.append(outro_dur)
+            print(f"[2D-Outro] Appended GSAP brand_bumper_3s outro ({outro_dur:.2f}s) -> {outro_rendered_gsap}", flush=True)
+        else:
             outro_html = build_outro_html(
                 theme=theme,
                 width=canvas_w,
