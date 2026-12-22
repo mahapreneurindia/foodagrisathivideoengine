@@ -1861,7 +1861,13 @@ def _run_scene_cached_2d_pipeline(
 ) -> dict:
     """Render/reuse independent per-scene segments and stitch with post-concat audio mastering."""
     from engine.compositor import _probe_audio_duration, build_outro_html, resolve_outro_text
-    from engine.playwright_2d_renderer import Playwright2DSession, build_scene_html, resolve_platform_target, resolve_visual_preset
+    from engine.playwright_2d_renderer import (
+        Playwright2DSession,
+        align_snapshot_visual_preset,
+        build_scene_html,
+        resolve_platform_target,
+        resolve_visual_preset,
+    )
     from engine.scene_cache import (
         compute_audio_hash,
         compute_visual_hash,
@@ -1871,7 +1877,7 @@ def _run_scene_cached_2d_pipeline(
         upload_segments_index,
     )
     from engine.shot_planner import plan_2d_shots
-    from engine.word_aligner import align_scene_words, extract_keyterms
+    from engine.word_aligner import align_scene_words, extract_keyterms, select_display_caption_text
     from tts_sarvam import resolve_edge_voice
 
     os.makedirs(work_dir, exist_ok=True)
@@ -1957,10 +1963,12 @@ def _run_scene_cached_2d_pipeline(
         dur = max(1.8, _probe_audio_duration(wav_path))
 
         extra_terms = [brand_kit.get("brand_name", "")] if isinstance(brand_kit, dict) and brand_kit.get("brand_name") else []
+        display_narration = select_display_caption_text(ch, fallback=narration)
         caption_phrases = align_scene_words(
             audio_path=wav_path,
             script_text=narration,
-            keyterms=extract_keyterms(narration, extra_terms=extra_terms),
+            display_text=display_narration,
+            keyterms=extract_keyterms(display_narration, extra_terms=extra_terms),
             duration_hint=dur,
             caption_style="center_pop" if pacing_preset == "zack_explainer" else "lower_third",
             language=job_language,
@@ -2063,6 +2071,16 @@ def _run_scene_cached_2d_pipeline(
             )
 
         if not rendered_seg:
+            _req_sp = (
+                (motion_template or {}).get("style_preset")
+                if isinstance(motion_template, dict)
+                else ""
+            ) or shot.get("style_preset") or ch.get("style_preset") or ""
+            _seg_vp = align_snapshot_visual_preset(
+                resolved_preset,
+                style_preset=str(_req_sp),
+                has_website_snapshot=bool(ch.get("website_url") or ch.get("snapshot_data_uri")),
+            )
             seg_html = build_scene_html(
                 shot={**ch, **shot},
                 theme=theme,
@@ -2074,7 +2092,7 @@ def _run_scene_cached_2d_pipeline(
                 scene_index=i,
                 total_scenes=len(chapters),
                 brand_kit=brand_kit,
-                visual_preset=resolved_preset,
+                visual_preset=_seg_vp,
                 platform_target=resolved_platform,
                 caption_phrases=caption_phrases,
             )

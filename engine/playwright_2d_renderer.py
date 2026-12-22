@@ -22,8 +22,28 @@ VISUAL_PRESETS = (
     "spotlight_stage",
     "aurora_glass",
 )
+LIGHT_STYLE_PRESETS = frozenset(
+    {
+        "editorial_light",
+        "paper_print",
+        "pastel_playful",
+        "brutalist_mono",
+        "flat_pop_photos",
+    }
+)
 CHOREOGRAPHY_MODES = ("slide_up", "zoom_pop", "lateral_reveal", "card_tilt_in")
 VALID_PLATFORM_TARGETS = ("universal", "meta", "youtube")
+
+
+def align_snapshot_visual_preset(
+    visual_preset: str,
+    style_preset: str | None = None,
+    has_website_snapshot: bool = False,
+) -> str:
+    """Use editorial_light on website-snapshot Scene 1 when a light style_preset is requested."""
+    if has_website_snapshot and str(style_preset or "").strip().lower() in LIGHT_STYLE_PRESETS:
+        return "editorial_light"
+    return visual_preset
 
 
 def resolve_platform_target(requested: str | None = None) -> str:
@@ -1440,13 +1460,13 @@ html, body {{
 }}
 .chk-txt {{ font-size: 22px; font-weight: 700; color: #FFFFFF; line-height: 1.3; }}
 .chk-latin {{ font-family: 'Inter', 'DejaVu Sans', 'Liberation Sans', Arial, sans-serif; }}
-.pill-grid-card {{ flex-direction: row; flex-wrap: wrap; justify-content: center; gap: 16px; padding: 30px 26px; }}
+.pill-grid-card {{ flex-direction: row; flex-wrap: wrap; justify-content: center; align-items: stretch; gap: 16px; padding: 30px 26px; }}
 .tag-pill {{
   display: inline-flex; align-items: center; gap: 12px;
   max-width: 100%; padding: 14px 22px; border-radius: 18px;
   background: rgba(255,255,255,0.08); border: 1.5px solid var(--brand-accent);
   color: #FFFFFF; font-size: 22px; font-weight: 800; line-height: 1.32;
-  white-space: normal; word-break: normal; overflow-wrap: break-word; text-align: left;
+  white-space: normal; word-break: normal; overflow-wrap: break-word; hyphens: none; text-align: left;
   box-shadow: 0 8px 20px rgba(0,0,0,0.28);
 }}
 .stage.stage-balanced {{ justify-content: center; gap: 36px; }}
