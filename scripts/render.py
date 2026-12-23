@@ -2987,24 +2987,31 @@ def main() -> None:
             )
         print(f"[GammaDeck] Bookends: intro={b_intro} outro={b_outro} reason={b_reason}", flush=True)
         _finalize_with_course_slates(args.output)
-        # Re-measure actual rendered intro slate & final.mp4 durations so SRT matches bookends exactly
+        # Re-measure actual rendered intro slate, outro slate & final.mp4 durations so SRT matches bookends
         actual_intro_offset = 0.0
-        final_video_dur = float(result_gamma.get("total_duration") or 0.0)
+        actual_outro_dur = 0.0
+        body_video_dur = float(result_gamma.get("total_duration") or 0.0)
+        final_video_dur = body_video_dur
         try:
             from engine.doc_stitcher import _probe_duration
             if os.path.isfile(args.output):
                 final_video_dur = _probe_duration(args.output)
             intro_slate_p = os.path.join(WORK_DIR, "course_norm_0.mp4")
             if b_intro and os.path.isfile(intro_slate_p):
-                # Subtract the 0.25s xfade overlap so Beat 1 cue lands right when intro audio ends
                 actual_intro_offset = max(0.0, _probe_duration(intro_slate_p) - 0.25)
+            outro_slate_p = os.path.join(WORK_DIR, "outro_bridge.mp4")
+            if b_outro and os.path.isfile(outro_slate_p):
+                actual_outro_dur = max(0.0, _probe_duration(outro_slate_p) - 0.25)
         except Exception:
             actual_intro_offset = max(0.0, intro_offset_sec - 0.25) if b_intro else 0.0
+        max_srt_end = max(0.5, final_video_dur - actual_outro_dur + 0.35) if final_video_dur > 0 else None
         srt_out = os.path.join(WORK_DIR, "captions.srt")
         srt_written = False
         try:
             from engine.gamma_deck import write_gamma_srt
-            srt_written = write_gamma_srt(timeline_items, srt_out, intro_offset_sec=actual_intro_offset)
+            srt_written = write_gamma_srt(
+                timeline_items, srt_out, intro_offset_sec=actual_intro_offset, max_end_sec=max_srt_end
+            )
         except Exception as srt_exc:
             print(f"[GammaDeck] SRT rewrite skipped ({type(srt_exc).__name__})")
         try:
@@ -3012,7 +3019,10 @@ def main() -> None:
             meta_d = json.load(open(meta_p, "r", encoding="utf-8")) if os.path.isfile(meta_p) else {}
             if srt_written and os.path.isfile(srt_out):
                 meta_d["srt_path"] = srt_out
+            if body_video_dur > 0:
+                meta_d["body_duration"] = round(body_video_dur, 2)
             if final_video_dur > 0:
+                meta_d["final_duration"] = round(final_video_dur, 2)
                 meta_d["total_duration"] = round(final_video_dur, 2)
             with open(meta_p, "w", encoding="utf-8") as mf:
                 json.dump(meta_d, mf, indent=2)
@@ -3026,7 +3036,11 @@ def main() -> None:
             _r_skipped = int(getattr(_ts_mod, "LAST_RULES_SKIPPED", 0))
         except Exception:
             _s_reason, _r_tenant, _r_dict, _r_skipped = "none", 0, 0, 0
-        _tpl_status = f"workspace_template_id={gamma_opts['gamma_template_id']}" if gamma_opts.get("gamma_template_id") else "no_template_configured"
+        _tpl_status = (
+            f"workspace_template_id={gamma_opts['gamma_template_id']} template_excluded_theme_id=True"
+            if gamma_opts.get("gamma_template_id")
+            else "no_template_configured"
+        )
         _cfg_bd = result_gamma.get("logo_backdrop", gamma_backdrop)
         _app_bd = result_gamma.get("logo_backdrop_applied", _cfg_bd)
         print(
