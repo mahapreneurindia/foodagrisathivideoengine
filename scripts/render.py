@@ -68,7 +68,9 @@ from themes import select_theme
 from tts_sarvam import (
     get_pinned_edge_voice,
     reset_edge_voice_lock,
+    resolve_edge_voice,
     resolve_scene_speaker,
+    resolve_tts_provider,
     sanitize_tts_text,
     synthesize_marathi_tts,
     tighten_wav_silence,
@@ -135,8 +137,13 @@ def get_sarvam_audio(
     voice_gender: str | None = None,
     brand_name: str = "",
     brand_pronunciation: str = "",
+    edge_voice: str | None = None,
+    scene_role: str = "",
+    chapter_idx: int = 0,
+    total_chapters: int = 1,
+    edge_prosody_enabled: bool = True,
 ) -> str:
-    """Generate voiceover audio via primary edge-tts or opt-in Sarvam AI TTS."""
+    """Generate voiceover audio via primary edge_tts or opt-in Sarvam AI TTS."""
     audio_path = os.path.join(WORK_DIR, f"audio_{index}.wav")
     return synthesize_marathi_tts(
         text=text,
@@ -153,6 +160,11 @@ def get_sarvam_audio(
         voice_gender=voice_gender,
         brand_name=brand_name,
         brand_pronunciation=brand_pronunciation,
+        edge_voice=edge_voice,
+        scene_role=scene_role,
+        chapter_idx=chapter_idx,
+        total_chapters=total_chapters,
+        edge_prosody_enabled=edge_prosody_enabled,
     )
 
 
@@ -2418,7 +2430,7 @@ def main() -> None:
             or payload.get("language")
             or "mr-IN"
         ).strip()
-        tts_provider = str(script_data.get("tts_provider") or data.get("tts_provider") or payload.get("tts_provider") or "").strip().lower() or None
+        tts_provider = resolve_tts_provider({**payload, "data": data, "script_data": script_data, "brand_kit": brand_kit})
         voice_gender = str(script_data.get("voice_gender") or data.get("voice_gender") or payload.get("voice_gender") or "").strip().lower() or None
         tts_model = str(script_data.get("tts_model") or data.get("tts_model") or payload.get("tts_model") or "").strip() or None
         tts_speaker = str(
@@ -2482,9 +2494,16 @@ def main() -> None:
         else (data.get("include_outro") if "include_outro" in data else payload.get("include_outro", True))
     )
     include_outro = False if (args.chapter_index is not None or str(raw_inc_outro).strip().lower() in ("false", "0", "no") or raw_inc_outro is False) else True
-    tts_provider = str(
-        script_data.get("tts_provider") or data.get("tts_provider") or payload.get("tts_provider") or ""
-    ).strip().lower() or None
+    tts_provider = resolve_tts_provider({**payload, "data": data, "script_data": script_data, "brand_kit": brand_kit})
+    _tts_cfg_ctx = {**payload, "data": data, "script_data": script_data, "brand_kit": brand_kit}
+    edge_voice_override = resolve_edge_voice(
+        language=str(script_data.get("ttsLanguageCode") or script_data.get("language") or data.get("language") or payload.get("language") or "en"),
+        voice_gender=str(script_data.get("voice_gender") or data.get("voice_gender") or payload.get("voice_gender") or "").strip().lower() or None,
+        payload_or_config=_tts_cfg_ctx,
+    )
+    edge_prosody_enabled = bool(
+        script_data.get("edge_prosody_enabled", data.get("edge_prosody_enabled", payload.get("edge_prosody_enabled", True)))
+    )
     budget_degraded = bool(
         pdata.get("budget_degraded")
         or script_data.get("budget_degraded")
@@ -2492,7 +2511,7 @@ def main() -> None:
         or (os.environ.get("BUDGET_DEGRADED") or "").strip().lower() in ("1", "true", "yes")
     )
     if budget_degraded:
-        tts_provider = "edge-tts"
+        tts_provider = "edge_tts"
         os.environ["BUDGET_DEGRADED"] = "1"
         try:
             from engine.telemetry import add_fallback, set_degraded_by_budget, set_tts_provider
@@ -2796,6 +2815,11 @@ def main() -> None:
             voice_gender=voice_gender,
             brand_name=brand_kit.get("brand_name", ""),
             brand_pronunciation=brand_pronunciation,
+            edge_voice=edge_voice_override,
+            scene_role=scene_title,
+            chapter_idx=i,
+            total_chapters=len(chapters),
+            edge_prosody_enabled=edge_prosody_enabled,
         )
         curr_pinned = get_pinned_edge_voice()
         if not prev_pinned and curr_pinned:
@@ -3060,17 +3084,28 @@ def main() -> None:
         srt_out = os.path.join(WORK_DIR, "captions.srt")
         srt_written = False
         try:
-            from engine.gamma_deck import write_gamma_srt
+            from engine.gamma_deck import burn_srt_onto_video, resolve_burn_captions, write_gamma_srt
             srt_written = write_gamma_srt(
                 timeline_items, srt_out, intro_offset_sec=actual_intro_offset, max_end_sec=max_srt_end
             )
+            burn_requested = resolve_burn_captions(
+                {**payload, "data": data, "script_data": script_data, "course_meta": course_meta, "brand_kit": brand_kit}
+            )
         except Exception as srt_exc:
+            burn_requested = False
             print(f"[GammaDeck] SRT rewrite skipped ({type(srt_exc).__name__})")
+        captions_burned = False
+        if burn_requested and srt_written and os.path.isfile(srt_out):
+            captions_burned, _ = burn_srt_onto_video(
+                args.output, srt_out, args.output, lang=gamma_opts["language_code"]
+            )
         try:
             meta_p = os.path.join(WORK_DIR, "render_meta.json")
             meta_d = json.load(open(meta_p, "r", encoding="utf-8")) if os.path.isfile(meta_p) else {}
             if srt_written and os.path.isfile(srt_out):
                 meta_d["srt_path"] = srt_out
+            meta_d["captions_burned"] = bool(captions_burned)
+            meta_d["tts_voice"] = str(edge_voice_override if tts_provider == "edge_tts" else (tts_speaker or "default"))
             if body_video_dur > 0:
                 meta_d["body_duration"] = round(body_video_dur, 2)
             if final_video_dur > 0:
@@ -3092,18 +3127,23 @@ def main() -> None:
         _text_mode = str(result_gamma.get("text_mode") or "preserve")
         _cfg_bd = result_gamma.get("logo_backdrop", gamma_backdrop)
         _app_bd = result_gamma.get("logo_backdrop_applied", _cfg_bd)
+        _resolved_qa_voice = (
+            resolve_edge_voice(language=gamma_opts["language_code"], voice_gender=voice_gender, edge_voice=edge_voice_override, payload_or_config=_tts_cfg_ctx)
+            if tts_provider == "edge_tts"
+            else str(tts_speaker or "default")
+        )
         print(
             f"[RenderQA] path=gamma_deck lang={gamma_opts['language_code']} "
-            f"tts_provider={str(data.get('tts_provider') or script_data.get('tts_provider') or 'edge-tts')} "
+            f"tts_provider={tts_provider} tts_voice={_resolved_qa_voice} edge_prosody={'enabled' if edge_prosody_enabled else 'flat'} "
             f"sarvam_reason={_s_reason} rules_total={_r_tenant}(dict={_r_dict}) rules_skipped={_r_skipped} "
             f"logo_backdrop={_cfg_bd}(applied={_app_bd}) "
             f"watermark={result_gamma.get('watermark', False)} gamma_condensed={_text_mode != 'preserve'} "
-            f"template_status={_tpl_status} srt_written={srt_written} "
+            f"template_status={_tpl_status} srt_written={srt_written} captions_burned={captions_burned} "
             f"intro_offset={actual_intro_offset:.2f} final_duration={final_video_dur:.2f} "
             f"overlays={result_gamma.get('overlays_applied', 0)} intro={b_intro} outro={b_outro}",
             flush=True,
         )
-        summary_gamma = {**result_gamma, "final_duration": round(final_video_dur, 2)}
+        summary_gamma = {**result_gamma, "final_duration": round(final_video_dur, 2), "captions_burned": bool(captions_burned)}
         summary_gamma.pop("total_duration", None)
         print(f"Final gamma_deck video saved to {args.output}: {summary_gamma}", flush=True)
         return
