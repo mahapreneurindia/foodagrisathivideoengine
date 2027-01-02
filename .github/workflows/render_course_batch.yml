@@ -127,14 +127,18 @@ jobs:
           fi
 
       - name: Send Fallback Failure Webhook
-        if: failure()
+        if: failure() || cancelled()
         env:
           NEXTJS_APP_URL: ${{ secrets.NEXTJS_APP_URL }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
           VIDEO_WEBHOOK_SECRET: ${{ secrets.VIDEO_WEBHOOK_SECRET }}
+          JOB_TOKEN: ${{ github.event.client_payload.job_token || env.JOB_TOKEN }}
           TENANT_ID: ${{ inputs.tenant_id || github.event.client_payload.tenant_id || '' }}
           COURSE_PROJECT_ID: ${{ inputs.course_project_id || github.event.client_payload.course_project_id || '' }}
         run: |
+          if [ -n "$JOB_TOKEN" ]; then
+            echo "::add-mask::$JOB_TOKEN"
+          fi
           if [ -z "$NEXTJS_APP_URL" ]; then
             exit 0
           fi

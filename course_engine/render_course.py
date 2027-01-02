@@ -2,9 +2,11 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
+import uuid
 import wave
 
 import numpy as np
@@ -681,6 +683,27 @@ def main() -> None:
                     total_duration=cursor,
                     output_path=out_mp4,
                 )
+                try:
+                    from engine.gamma_deck import (
+                        burn_srt_onto_video,
+                        resolve_burn_captions,
+                        write_gamma_srt,
+                    )
+                    skia_srt_path = os.path.join(lesson_dir, "captions.srt")
+                    skia_intro_off = 2.5 if _include_intro else 0.0
+                    if write_gamma_srt(timeline, skia_srt_path, intro_offset_sec=skia_intro_off) and os.path.isfile(skia_srt_path):
+                        with open(skia_srt_path, "r", encoding="utf-8", errors="replace") as sf:
+                            _srt_content = sf.read()
+                        _render_qa["srt_written"] = True
+                        if resolve_burn_captions({**payload, "lesson": lesson, "brand_kit": _bk}):
+                            try:
+                                _burned, _ = burn_srt_onto_video(out_mp4, skia_srt_path, out_mp4, lang=language)
+                                _render_qa["captions_burned"] = bool(_burned)
+                            except Exception as _burn_exc:
+                                print(f"[CourseBatch] Warning: Skia subtitle burn failed ({type(_burn_exc).__name__})", flush=True)
+                                _render_qa["captions_burned"] = False
+                except Exception as _srt_exc:
+                    print(f"[CourseBatch] Warning: Skia SRT generation skipped ({type(_srt_exc).__name__})", flush=True)
             _qa_tts_voice = (
                 resolve_edge_voice(language=language, edge_voice=lesson.get("edge_voice") or edge_voice_override, payload_or_config=payload)
                 if voice_provider == "edge_tts"
@@ -696,10 +719,12 @@ def main() -> None:
                 flush=True,
             )
 
-            # Use traversal-free per-lesson basename & batch course_project_id (bound to jobToken)
-            safe_mod = str(mod_num).replace("..", "").replace("/", "").replace("\\", "").strip() or "1"
-            safe_les = str(les_num).replace("..", "").replace("/", "").replace("\\", "").strip() or str(idx + 1)
-            asset_filename = f"lesson_{safe_mod}_{safe_les}.mp4"
+            # Use traversal-free per-lesson basename with unique run suffix & batch course_project_id (bound to jobToken)
+            safe_mod = re.sub(r"[^A-Za-z0-9]", "", str(mod_num)).strip() or "1"
+            safe_les = re.sub(r"[^A-Za-z0-9]", "", str(les_num)).strip() or str(idx + 1)
+            run_id_tail = re.sub(r"[^A-Za-z0-9]", "", (os.environ.get("GITHUB_RUN_ID") or "")[-6:])
+            run_suffix = f"{run_id_tail}{uuid.uuid4().hex[:6]}"
+            asset_filename = f"lesson_{safe_mod}_{safe_les}_{run_suffix}.mp4"
             upload_job_id = course_project_id or str(os.getenv("JOB_ID") or "course")
             video_url = _upload_to_supabase(
                 out_mp4,

@@ -38,6 +38,10 @@ def parse_course_meta(payload: dict[str, Any] | None) -> dict[str, Any] | None:
                 raw = src["series_meta"]
                 raw_is_series = True
                 break
+            if isinstance(src, dict) and isinstance(src.get("documentary_meta"), dict) and src["documentary_meta"]:
+                raw = src["documentary_meta"]
+                raw_is_series = True
+                break
 
     def _pick_any(*keys: str) -> Any:
         for src in (raw or {}, script_data, data_obj, job_cfg, meta_obj, cp_obj, payload):

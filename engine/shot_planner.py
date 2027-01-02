@@ -124,6 +124,7 @@ def resolve_render_style_and_theme(
     )
     render_style = _RENDER_STYLE_ALIASES.get(raw_style.strip().lower(), raw_style.strip().lower())
     if render_style not in _VALID_RENDER_STYLES:
+        print(f"[RenderStyle] Unknown render_style={raw_style!r}; falling back to hybrid", flush=True)
         render_style = "hybrid"
 
     branding = (

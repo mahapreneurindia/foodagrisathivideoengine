@@ -393,6 +393,26 @@ jobs:
               if k in res and res[k] is not None:
                   body[k] = res[k]
 
+          import math
+          raw_dur = res.get("total_duration_sec") or res.get("duration_sec") or meta.get("final_duration") or meta.get("total_duration")
+          try:
+              dur_val = float(raw_dur) if raw_dur is not None else 0.0
+              if math.isfinite(dur_val) and dur_val > 0:
+                  body["duration_sec"] = round(dur_val, 3)
+          except (TypeError, ValueError):
+              pass
+
+          render_qa = res.get("render_qa") if isinstance(res.get("render_qa"), dict) else (meta.get("render_qa") if isinstance(meta.get("render_qa"), dict) else None)
+          if render_qa is not None:
+              body["render_qa"] = render_qa
+
+          lesson_id = res.get("lesson_id") or meta.get("lesson_id") or pdata.get("lesson_id") or pdata.get("lessonId")
+          course_project_id = res.get("course_project_id") or meta.get("course_project_id") or pdata.get("course_project_id") or pdata.get("courseProjectId")
+          if lesson_id:
+              body["lesson_id"] = str(lesson_id)
+          if course_project_id:
+              body["course_project_id"] = str(course_project_id)
+
           if meta.get("contains_synthetic_media") or res.get("contains_synthetic_media"):
               body["contains_synthetic_media"] = True
           stock_attrs = meta.get("stock_attributions") or res.get("stock_attributions")
@@ -768,6 +788,9 @@ jobs:
           import json, os
 
           res = json.load(open("/tmp/video-job/upload_result.json")) if os.path.isfile("/tmp/video-job/upload_result.json") else {}
+          meta = json.load(open("/tmp/video-job/render_meta.json")) if os.path.isfile("/tmp/video-job/render_meta.json") else {}
+          pdata_raw = json.load(open("/tmp/video-job/payload.json")) if os.path.isfile("/tmp/video-job/payload.json") else {}
+          pdata = pdata_raw.get("client_payload", pdata_raw) if isinstance(pdata_raw, dict) else {}
           agg = json.load(open("/tmp/video-job/agg_telemetry.json")) if os.path.isfile("/tmp/video-job/agg_telemetry.json") else {
               "total_ms": 0,
               "stages_ms": {"tts_ms": 0, "broll_ms": 0, "slides_ms": 0, "render_ms": 0, "upload_ms": 0},
@@ -802,6 +825,23 @@ jobs:
               "theme": os.environ.get("VIDEO_THEME", "auto"),
               "render_report": agg,
           }
+          import math
+          raw_dur = res.get("total_duration_sec") or res.get("duration_sec") or meta.get("final_duration") or meta.get("total_duration")
+          try:
+              dur_val = float(raw_dur) if raw_dur is not None else 0.0
+              if math.isfinite(dur_val) and dur_val > 0:
+                  body["duration_sec"] = round(dur_val, 3)
+          except (TypeError, ValueError):
+              pass
+          render_qa = res.get("render_qa") if isinstance(res.get("render_qa"), dict) else (meta.get("render_qa") if isinstance(meta.get("render_qa"), dict) else None)
+          if render_qa is not None:
+              body["render_qa"] = render_qa
+          lesson_id = res.get("lesson_id") or meta.get("lesson_id") or pdata.get("lesson_id") or pdata.get("lessonId")
+          course_project_id = res.get("course_project_id") or meta.get("course_project_id") or pdata.get("course_project_id") or pdata.get("courseProjectId")
+          if lesson_id:
+              body["lesson_id"] = str(lesson_id)
+          if course_project_id:
+              body["course_project_id"] = str(course_project_id)
           if final_status == "failed":
               fail_path = "/tmp/video-job/failure.json"
               fail_info = json.load(open(fail_path, encoding="utf-8")) if os.path.isfile(fail_path) else {}

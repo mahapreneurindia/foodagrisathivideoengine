@@ -1624,10 +1624,10 @@ def render_2d_animation_video(
                     ),
                 )
                 tpl_props.setdefault("hero_stat", shot.get("highlight_stat") or sc_data.get("hero_stat") or "")
-                tpl_props.setdefault("claim_short", shot.get("scene_title") or sc_data.get("title") or "")
+                tpl_props.setdefault("claim_short", shot.get("scene_title") or sc_data.get("title") or sc_data.get("claim_text") or "")
                 tpl_props.setdefault("citation_label", sc_data.get("citation_label") or "")
                 tpl_props.setdefault("source_title", sc_data.get("source_title") or "")
-                tpl_props.setdefault("page_number", sc_data.get("page_number") or "")
+                tpl_props.setdefault("page_number", sc_data.get("page_number") or sc_data.get("page_range") or "")
                 tpl_props.setdefault("date_label", sc_data.get("date_label") or "")
                 tpl_props.setdefault("highlight_quote", sc_data.get("highlight_quote") or "")
                 tpl_props.setdefault("subtitle", shot.get("subtitle") or sc_data.get("subtitle") or "")

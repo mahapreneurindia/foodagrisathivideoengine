@@ -644,6 +644,23 @@ def normalize_chapter(
         out["checklist_items"] = ch.get("checklist")
     if ch.get("hero_stat") and not out.get("highlight_stat"):
         out["highlight_stat"] = str(ch.get("hero_stat")).strip()
+    if ch.get("page_range") and not out.get("page_number"):
+        out["page_number"] = ch.get("page_range")
+    if ch.get("claim_text") and not out.get("claim_short"):
+        out["claim_short"] = ch.get("claim_text")
+    if isinstance(out.get("citations"), list):
+        norm_cits = []
+        for _cit in out["citations"]:
+            if isinstance(_cit, dict):
+                _c = dict(_cit)
+                if _c.get("page_range") and not _c.get("page_number"):
+                    _c["page_number"] = _c.get("page_range")
+                if _c.get("claim_text") and not _c.get("claim_short"):
+                    _c["claim_short"] = _c.get("claim_text")
+                norm_cits.append(_c)
+            else:
+                norm_cits.append(_cit)
+        out["citations"] = norm_cits
     return out
 
 
@@ -2040,10 +2057,10 @@ def _run_scene_cached_2d_pipeline(
                 ),
             )
             tpl_props.setdefault("hero_stat", ch.get("hero_stat") or shot.get("highlight_stat") or "")
-            tpl_props.setdefault("claim_short", ch.get("title") or "")
+            tpl_props.setdefault("claim_short", ch.get("claim_short") or ch.get("claim_text") or ch.get("title") or "")
             tpl_props.setdefault("citation_label", ch.get("citation_label") or "")
             tpl_props.setdefault("source_title", ch.get("source_title") or "")
-            tpl_props.setdefault("page_number", ch.get("page_number") or "")
+            tpl_props.setdefault("page_number", ch.get("page_number") or ch.get("page_range") or "")
             tpl_props.setdefault("date_label", ch.get("date_label") or "")
             tpl_props.setdefault("highlight_quote", ch.get("highlight_quote") or "")
             tpl_props.setdefault("subtitle", ch.get("subtitle") or shot.get("subtitle") or "")
@@ -3035,153 +3052,191 @@ def main() -> None:
         print(f"Final ugc_clone video saved to {args.output}: {result_ugc}")
         return
 
+    gamma_fallback_used = False
+    gamma_fallback_reason = ""
     if render_style == "gamma_deck":
-        gamma_key = resolve_gamma_api_key(payload)
-        gamma_opts = extract_gamma_options(payload)
-        with telemetry_stage("slides_ms", WORK_DIR):
-            png_cards = generate_gamma_deck_pngs(
-                video_title=video_title,
-                chapters=chapters,
-                aspect_ratio=aspect_ratio,
-                gamma_api_key=gamma_key,
-                work_dir=WORK_DIR,
-                theme=theme,
-                brand_kit=brand_kit,
-                gamma_template_id=gamma_opts["gamma_template_id"],
-                gamma_theme_id=gamma_opts.get("gamma_theme_id", ""),
-                gamma_theme_hint=gamma_opts["gamma_theme_hint"],
-                detected_subject=gamma_opts["detected_subject"],
-                gamma_subject_config=gamma_opts["gamma_subject_config"],
-                language=gamma_opts["language"],
-                language_code=gamma_opts["language_code"],
-                image_source=gamma_opts["image_source"],
-            )
-        gamma_logo_path = None
-        if isinstance(brand_kit, dict):
-            raw_logo = str(brand_kit.get("logo_path") or brand_kit.get("logo_url") or "").strip()
-            if raw_logo and os.path.isfile(raw_logo):
-                gamma_logo_path = raw_logo
-        from engine.gamma_deck import resolve_logo_backdrop
-        gamma_backdrop = resolve_logo_backdrop(brand_kit if isinstance(brand_kit, dict) else {}, payload)
-        gamma_locked_facts = (
-            script_data.get("locked_facts")
-            or data.get("locked_facts")
-            or payload.get("locked_facts")
-            or []
-        )
-        if not isinstance(gamma_locked_facts, list):
-            gamma_locked_facts = []
-        b_intro = bool(course_meta.get("include_intro_slate")) if course_meta else False
-        b_outro = bool(course_meta.get("include_outro_bridge")) if course_meta else False
-        b_reason = "ok" if course_meta else "no_course_meta_or_flags"
-        if course_meta and not b_intro and not b_outro:
-            b_reason = "intro_and_outro_disabled_by_flag"
-        intro_offset_sec = 2.8 if b_intro else 0.0
-        with telemetry_stage("render_ms", WORK_DIR):
-            result_gamma = render_gamma_deck_video(
-                png_cards=png_cards,
-                timeline_items=timeline_items,
-                theme_name=theme_name,
-                theme=theme,
-                canvas_w=canvas_w,
-                canvas_h=canvas_h,
-                work_dir=WORK_DIR,
-                master_audio_path=master_audio_path,
-                output_mp4=args.output,
-                bgm_enabled=bgm_enabled,
-                pacing_preset=pacing_preset,
-                brand_logo_path=gamma_logo_path,
-                brand_kit=brand_kit if isinstance(brand_kit, dict) else {},
-                logo_backdrop=gamma_backdrop,
-                locked_facts=gamma_locked_facts,
-                intro_offset_sec=intro_offset_sec,
-            )
-        print(f"[GammaDeck] Bookends: intro={b_intro} outro={b_outro} reason={b_reason}", flush=True)
-        _finalize_with_course_slates(args.output)
-        # Re-measure actual rendered intro slate, outro slate & final.mp4 durations so SRT matches bookends
-        actual_intro_offset = 0.0
-        actual_outro_dur = 0.0
-        body_video_dur = float(result_gamma.get("total_duration") or 0.0)
-        final_video_dur = body_video_dur
         try:
-            from engine.doc_stitcher import _probe_duration
-            if os.path.isfile(args.output):
-                final_video_dur = _probe_duration(args.output)
-            intro_slate_p = os.path.join(WORK_DIR, "course_norm_0.mp4")
-            if b_intro and os.path.isfile(intro_slate_p):
-                actual_intro_offset = max(0.0, _probe_duration(intro_slate_p) - 0.25)
-            outro_slate_p = os.path.join(WORK_DIR, "outro_bridge.mp4")
-            if b_outro and os.path.isfile(outro_slate_p):
-                actual_outro_dur = max(0.0, _probe_duration(outro_slate_p) - 0.25)
-        except Exception:
-            actual_intro_offset = max(0.0, intro_offset_sec - 0.25) if b_intro else 0.0
-        max_srt_end = max(0.5, final_video_dur - actual_outro_dur + 0.35) if final_video_dur > 0 else None
-        srt_out = os.path.join(WORK_DIR, "captions.srt")
-        srt_written = False
-        try:
-            from engine.gamma_deck import burn_srt_onto_video, resolve_burn_captions, write_gamma_srt
-            srt_written = write_gamma_srt(
-                timeline_items, srt_out, intro_offset_sec=actual_intro_offset, max_end_sec=max_srt_end
+            gamma_key = resolve_gamma_api_key(payload)
+            gamma_opts = extract_gamma_options(payload)
+            with telemetry_stage("slides_ms", WORK_DIR):
+                png_cards = generate_gamma_deck_pngs(
+                    video_title=video_title,
+                    chapters=chapters,
+                    aspect_ratio=aspect_ratio,
+                    gamma_api_key=gamma_key,
+                    work_dir=WORK_DIR,
+                    theme=theme,
+                    brand_kit=brand_kit,
+                    gamma_template_id=gamma_opts["gamma_template_id"],
+                    gamma_theme_id=gamma_opts.get("gamma_theme_id", ""),
+                    gamma_theme_hint=gamma_opts["gamma_theme_hint"],
+                    detected_subject=gamma_opts["detected_subject"],
+                    gamma_subject_config=gamma_opts["gamma_subject_config"],
+                    language=gamma_opts["language"],
+                    language_code=gamma_opts["language_code"],
+                    image_source=gamma_opts["image_source"],
+                )
+            gamma_logo_path = None
+            if isinstance(brand_kit, dict):
+                raw_logo = str(brand_kit.get("logo_path") or brand_kit.get("logo_url") or "").strip()
+                if raw_logo and os.path.isfile(raw_logo):
+                    gamma_logo_path = raw_logo
+            from engine.gamma_deck import resolve_logo_backdrop
+            gamma_backdrop = resolve_logo_backdrop(brand_kit if isinstance(brand_kit, dict) else {}, payload)
+            gamma_locked_facts = (
+                script_data.get("locked_facts")
+                or data.get("locked_facts")
+                or payload.get("locked_facts")
+                or []
             )
-            burn_requested = resolve_burn_captions(
-                {**payload, "data": data, "script_data": script_data, "course_meta": course_meta, "brand_kit": brand_kit}
+            if not isinstance(gamma_locked_facts, list):
+                gamma_locked_facts = []
+            b_intro = bool(course_meta.get("include_intro_slate")) if course_meta else False
+            b_outro = bool(course_meta.get("include_outro_bridge")) if course_meta else False
+            b_reason = "ok" if course_meta else "no_course_meta_or_flags"
+            if course_meta and not b_intro and not b_outro:
+                b_reason = "intro_and_outro_disabled_by_flag"
+            intro_offset_sec = 2.8 if b_intro else 0.0
+            with telemetry_stage("render_ms", WORK_DIR):
+                result_gamma = render_gamma_deck_video(
+                    png_cards=png_cards,
+                    timeline_items=timeline_items,
+                    theme_name=theme_name,
+                    theme=theme,
+                    canvas_w=canvas_w,
+                    canvas_h=canvas_h,
+                    work_dir=WORK_DIR,
+                    master_audio_path=master_audio_path,
+                    output_mp4=args.output,
+                    bgm_enabled=bgm_enabled,
+                    pacing_preset=pacing_preset,
+                    brand_logo_path=gamma_logo_path,
+                    brand_kit=brand_kit if isinstance(brand_kit, dict) else {},
+                    logo_backdrop=gamma_backdrop,
+                    locked_facts=gamma_locked_facts,
+                    intro_offset_sec=intro_offset_sec,
+                )
+            print(f"[GammaDeck] Bookends: intro={b_intro} outro={b_outro} reason={b_reason}", flush=True)
+            _finalize_with_course_slates(args.output)
+            # Re-measure actual rendered intro slate, outro slate & final.mp4 durations so SRT matches bookends
+            actual_intro_offset = 0.0
+            actual_outro_dur = 0.0
+            body_video_dur = float(result_gamma.get("total_duration") or 0.0)
+            final_video_dur = body_video_dur
+            try:
+                from engine.doc_stitcher import _probe_duration
+                if os.path.isfile(args.output):
+                    final_video_dur = _probe_duration(args.output)
+                intro_slate_p = os.path.join(WORK_DIR, "course_norm_0.mp4")
+                if b_intro and os.path.isfile(intro_slate_p):
+                    actual_intro_offset = max(0.0, _probe_duration(intro_slate_p) - 0.25)
+                outro_slate_p = os.path.join(WORK_DIR, "outro_bridge.mp4")
+                if b_outro and os.path.isfile(outro_slate_p):
+                    actual_outro_dur = max(0.0, _probe_duration(outro_slate_p) - 0.25)
+            except Exception:
+                actual_intro_offset = max(0.0, intro_offset_sec - 0.25) if b_intro else 0.0
+            max_srt_end = max(0.5, final_video_dur - actual_outro_dur + 0.35) if final_video_dur > 0 else None
+            srt_out = os.path.join(WORK_DIR, "captions.srt")
+            srt_written = False
+            try:
+                from engine.gamma_deck import burn_srt_onto_video, resolve_burn_captions, write_gamma_srt
+                srt_written = write_gamma_srt(
+                    timeline_items, srt_out, intro_offset_sec=actual_intro_offset, max_end_sec=max_srt_end
+                )
+                burn_requested = resolve_burn_captions(
+                    {**payload, "data": data, "script_data": script_data, "course_meta": course_meta, "brand_kit": brand_kit}
+                )
+            except Exception as srt_exc:
+                burn_requested = False
+                print(f"[GammaDeck] SRT rewrite skipped ({type(srt_exc).__name__})")
+            captions_burned = False
+            if burn_requested and srt_written and os.path.isfile(srt_out):
+                captions_burned, _ = burn_srt_onto_video(
+                    args.output, srt_out, args.output, lang=gamma_opts["language_code"]
+                )
+            _resolved_qa_voice = (
+                resolve_edge_voice(language=gamma_opts["language_code"], voice_gender=voice_gender, edge_voice=edge_voice_override, payload_or_config=_tts_cfg_ctx)
+                if tts_provider == "edge_tts"
+                else str(tts_speaker or "default")
             )
-        except Exception as srt_exc:
-            burn_requested = False
-            print(f"[GammaDeck] SRT rewrite skipped ({type(srt_exc).__name__})")
-        captions_burned = False
-        if burn_requested and srt_written and os.path.isfile(srt_out):
-            captions_burned, _ = burn_srt_onto_video(
-                args.output, srt_out, args.output, lang=gamma_opts["language_code"]
+            _tpl_status = str(result_gamma.get("template_status") or "no_template_configured")
+            _text_mode = str(result_gamma.get("text_mode") or "preserve")
+            _cfg_bd = result_gamma.get("logo_backdrop", gamma_backdrop)
+            _app_bd = result_gamma.get("logo_backdrop_applied", _cfg_bd)
+            try:
+                meta_p = os.path.join(WORK_DIR, "render_meta.json")
+                meta_d = json.load(open(meta_p, "r", encoding="utf-8")) if os.path.isfile(meta_p) else {}
+                if srt_written and os.path.isfile(srt_out):
+                    meta_d["srt_path"] = srt_out
+                meta_d["captions_burned"] = bool(captions_burned)
+                meta_d["tts_voice"] = str(edge_voice_override if tts_provider == "edge_tts" else (tts_speaker or "default"))
+                if body_video_dur > 0:
+                    meta_d["body_duration"] = round(body_video_dur, 2)
+                if final_video_dur > 0:
+                    meta_d["final_duration"] = round(final_video_dur, 2)
+                    meta_d["total_duration"] = round(final_video_dur, 2)
+                meta_d["render_qa"] = {
+                    "renderer": "gamma_deck",
+                    "lang": gamma_opts["language_code"],
+                    "tts_provider": tts_provider,
+                    "tts_voice": _resolved_qa_voice,
+                    "logo_backdrop": _cfg_bd,
+                    "template_status": _tpl_status,
+                    "srt_written": bool(srt_written),
+                    "captions_burned": bool(captions_burned),
+                    "overlays": int(result_gamma.get("overlays_applied", 0)),
+                    "intro": bool(b_intro),
+                    "outro": bool(b_outro),
+                    "gamma_fallback_used": False,
+                }
+                with open(meta_p, "w", encoding="utf-8") as mf:
+                    json.dump(meta_d, mf, indent=2)
+            except Exception:
+                pass
+            try:
+                import tts_sarvam as _ts_mod
+                _s_reason = getattr(_ts_mod, "LAST_SARVAM_REASON", "none")
+                _r_tenant = int(getattr(_ts_mod, "LAST_TENANT_RULES_TOTAL", 0))
+                _r_dict = int(getattr(_ts_mod, "LAST_RULES_TOTAL", 0))
+                _r_skipped = int(getattr(_ts_mod, "LAST_RULES_SKIPPED", 0))
+            except Exception:
+                _s_reason, _r_tenant, _r_dict, _r_skipped = "none", 0, 0, 0
+            print(
+                f"[RenderQA] path=gamma_deck lang={gamma_opts['language_code']} "
+                f"tts_provider={tts_provider} tts_voice={_resolved_qa_voice} edge_prosody={'enabled' if edge_prosody_enabled else 'flat'} "
+                f"sarvam_reason={_s_reason} rules_total={_r_tenant}(dict={_r_dict}) rules_skipped={_r_skipped} "
+                f"logo_backdrop={_cfg_bd}(applied={_app_bd}) "
+                f"watermark={result_gamma.get('watermark', False)} gamma_condensed={_text_mode != 'preserve'} "
+                f"template_status={_tpl_status} srt_written={srt_written} captions_burned={captions_burned} "
+                f"intro_offset={actual_intro_offset:.2f} final_duration={final_video_dur:.2f} "
+                f"overlays={result_gamma.get('overlays_applied', 0)} intro={b_intro} outro={b_outro}",
+                flush=True,
             )
-        try:
-            meta_p = os.path.join(WORK_DIR, "render_meta.json")
-            meta_d = json.load(open(meta_p, "r", encoding="utf-8")) if os.path.isfile(meta_p) else {}
-            if srt_written and os.path.isfile(srt_out):
-                meta_d["srt_path"] = srt_out
-            meta_d["captions_burned"] = bool(captions_burned)
-            meta_d["tts_voice"] = str(edge_voice_override if tts_provider == "edge_tts" else (tts_speaker or "default"))
-            if body_video_dur > 0:
-                meta_d["body_duration"] = round(body_video_dur, 2)
-            if final_video_dur > 0:
-                meta_d["final_duration"] = round(final_video_dur, 2)
-                meta_d["total_duration"] = round(final_video_dur, 2)
-            with open(meta_p, "w", encoding="utf-8") as mf:
-                json.dump(meta_d, mf, indent=2)
-        except Exception:
-            pass
-        try:
-            import tts_sarvam as _ts_mod
-            _s_reason = getattr(_ts_mod, "LAST_SARVAM_REASON", "none")
-            _r_tenant = int(getattr(_ts_mod, "LAST_TENANT_RULES_TOTAL", 0))
-            _r_dict = int(getattr(_ts_mod, "LAST_RULES_TOTAL", 0))
-            _r_skipped = int(getattr(_ts_mod, "LAST_RULES_SKIPPED", 0))
-        except Exception:
-            _s_reason, _r_tenant, _r_dict, _r_skipped = "none", 0, 0, 0
-        _tpl_status = str(result_gamma.get("template_status") or "no_template_configured")
-        _text_mode = str(result_gamma.get("text_mode") or "preserve")
-        _cfg_bd = result_gamma.get("logo_backdrop", gamma_backdrop)
-        _app_bd = result_gamma.get("logo_backdrop_applied", _cfg_bd)
-        _resolved_qa_voice = (
-            resolve_edge_voice(language=gamma_opts["language_code"], voice_gender=voice_gender, edge_voice=edge_voice_override, payload_or_config=_tts_cfg_ctx)
-            if tts_provider == "edge_tts"
-            else str(tts_speaker or "default")
-        )
-        print(
-            f"[RenderQA] path=gamma_deck lang={gamma_opts['language_code']} "
-            f"tts_provider={tts_provider} tts_voice={_resolved_qa_voice} edge_prosody={'enabled' if edge_prosody_enabled else 'flat'} "
-            f"sarvam_reason={_s_reason} rules_total={_r_tenant}(dict={_r_dict}) rules_skipped={_r_skipped} "
-            f"logo_backdrop={_cfg_bd}(applied={_app_bd}) "
-            f"watermark={result_gamma.get('watermark', False)} gamma_condensed={_text_mode != 'preserve'} "
-            f"template_status={_tpl_status} srt_written={srt_written} captions_burned={captions_burned} "
-            f"intro_offset={actual_intro_offset:.2f} final_duration={final_video_dur:.2f} "
-            f"overlays={result_gamma.get('overlays_applied', 0)} intro={b_intro} outro={b_outro}",
-            flush=True,
-        )
-        summary_gamma = {**result_gamma, "final_duration": round(final_video_dur, 2), "captions_burned": bool(captions_burned)}
-        summary_gamma.pop("total_duration", None)
-        print(f"Final gamma_deck video saved to {args.output}: {summary_gamma}", flush=True)
-        return
+            summary_gamma = {**result_gamma, "final_duration": round(final_video_dur, 2), "captions_burned": bool(captions_burned)}
+            summary_gamma.pop("total_duration", None)
+            print(f"Final gamma_deck video saved to {args.output}: {summary_gamma}", flush=True)
+            return
+        except Exception as gamma_exc:
+            if not chapters:
+                raise
+            gamma_fallback_used = True
+            gamma_fallback_reason = f"{type(gamma_exc).__name__}"
+            print(
+                f"[GammaDeckFallback] GammaDeck failed ({gamma_fallback_reason}); falling back to 2D/Skia renderer",
+                flush=True,
+            )
+            render_style = "2d_animation"
+            try:
+                meta_p = os.path.join(WORK_DIR, "render_meta.json")
+                meta_d = json.load(open(meta_p, "r", encoding="utf-8")) if os.path.isfile(meta_p) else {}
+                qa_d = dict(meta_d.get("render_qa") or {}) if isinstance(meta_d.get("render_qa"), dict) else {}
+                qa_d["gamma_fallback_used"] = True
+                qa_d["gamma_fallback_reason"] = gamma_fallback_reason
+                meta_d["render_qa"] = qa_d
+                with open(meta_p, "w", encoding="utf-8") as mf:
+                    json.dump(meta_d, mf, indent=2)
+            except Exception:
+                pass
 
     if render_style in ("2d_animation", "25d_cutaway") or (render_style == "hybrid" and not use_stock_broll):
         effective_render_style = "25d_cutaway" if render_style == "25d_cutaway" else "2d_animation"

@@ -5,7 +5,8 @@ from __future__ import annotations
 import os
 from typing import Any
 
-ENGINE_VERSION = "2026.12.4"
+ENGINE_VERSION = "2027.01.1"
+WORKFLOW_VERSION = "2027.01.1"
 
 CAPABILITIES: list[str] = [
     "manifest_v1",
@@ -18,6 +19,9 @@ CAPABILITIES: list[str] = [
     "motion_graphics_v1",
     "motion_explainers_v1",
     "motion_explainers_v2",
+    "series_slates_v1",
+    "burn_captions_v1",
+    "gamma_longform_v1",
 ]
 
 
@@ -25,6 +29,7 @@ def get_engine_manifest() -> dict[str, Any]:
     """Return engine version, active capabilities, and current commit SHA."""
     return {
         "version": ENGINE_VERSION,
+        "workflow_version": WORKFLOW_VERSION,
         "capabilities": list(CAPABILITIES),
         "commit_sha": os.environ.get("GITHUB_SHA", ""),
     }

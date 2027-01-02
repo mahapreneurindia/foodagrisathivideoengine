@@ -3,9 +3,75 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import os
+import socket
 from typing import Any
 from urllib.parse import urlparse
+
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_METADATA_IPS = frozenset({ipaddress.ip_address("169.254.169.254")})
+
+
+def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True if an IP address is private, loopback, link-local, CGNAT, reserved, or metadata."""
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    return bool(
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_unspecified
+        or ip_obj.is_reserved
+        or ip_obj in _METADATA_IPS
+        or (isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NET)
+    )
+
+
+def validate_snapshot_url(url: str) -> str:
+    """Validate that `url` is a public http/https URL safe from SSRF (fails closed on DNS errors)."""
+    clean = str(url or "").strip()
+    if not clean:
+        raise ValueError("Empty URL")
+    parsed = urlparse(clean)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError(f"Disallowed URL scheme: {parsed.scheme!r}")
+    if parsed.username or parsed.password:
+        raise ValueError("Embedded URL credentials are not allowed")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("Missing URL hostname")
+    if host == "localhost" or host.endswith((".local", ".internal", ".localhost")):
+        raise ValueError(f"Blocked internal hostname: {host!r}")
+
+    # Direct IP literal check
+    try:
+        ip_lit = ipaddress.ip_address(host)
+    except ValueError:
+        ip_lit = None
+    if ip_lit is not None:
+        if _is_blocked_ip(ip_lit):
+            raise ValueError(f"Blocked IP address: {ip_lit}")
+        return clean
+
+    # DNS resolution check (fail closed on failure or empty result)
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme.lower() == "https" else 80), proto=socket.IPPROTO_TCP)
+    except OSError as exc:
+        raise ValueError(f"DNS resolution failed for {host!r}: {exc}") from exc
+    if not infos:
+        raise ValueError(f"DNS resolution returned no addresses for {host!r}")
+    for info in infos:
+        sockaddr = info[4]
+        raw_ip = sockaddr[0] if sockaddr else ""
+        try:
+            ip_obj = ipaddress.ip_address(raw_ip)
+        except ValueError as exc:
+            raise ValueError(f"Invalid resolved IP {raw_ip!r} for {host!r}") from exc
+        if _is_blocked_ip(ip_obj):
+            raise ValueError(f"Hostname {host!r} resolves to blocked IP {ip_obj}")
+    return clean
 
 _SNAPSHOT_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
 
@@ -162,9 +228,12 @@ def capture_website_snapshot(
 ) -> dict[str, Any] | None:
     """Capture a 2x Retina desktop/mobile PNG screenshot of `url` via headless Chromium."""
     clean_url = (url or "").strip()
-    parsed = urlparse(clean_url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    try:
+        clean_url = validate_snapshot_url(clean_url)
+    except ValueError as exc:
+        print(f"[WebsiteSnapshot] Blocked unsafe URL ({exc}); falling back to SVG.", flush=True)
         return None
+    parsed = urlparse(clean_url)
 
     ar_norm = "9:16" if str(aspect_ratio).strip() == "9:16" else "16:9"
     cache_key = (clean_url, ar_norm)
@@ -201,6 +270,19 @@ def capture_website_snapshot(
                     has_touch=is_mobile,
                 )
                 page = context.new_page()
+
+                def _ssrf_route_guard(route: Any) -> None:
+                    req_url = str(getattr(route.request, "url", "") or "").strip()
+                    req_scheme = urlparse(req_url).scheme.lower()
+                    if req_scheme in ("http", "https"):
+                        try:
+                            validate_snapshot_url(req_url)
+                        except ValueError:
+                            route.abort()
+                            return
+                    route.continue_()
+
+                page.route("**/*", _ssrf_route_guard)
                 try:
                     goto_resp = page.goto(clean_url, wait_until="networkidle", timeout=min(10000, timeout_ms))
                 except Exception:
